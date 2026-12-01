@@ -7,13 +7,16 @@ name: Components on kiln (advisory)
 # "Rocq Formal Proofs" job; this one repeats it under kiln, our own runtime.
 #
 # kiln runs meld-fused components, not raw ones, so the proof-audit component
-# goes through `meld fuse --reproducible` first. Versions follow the covalent
-# layer: meld 0.71.0 is what layer 2026.11.29 pins; kiln 0.9.1 (the startup
-# hang fix, kiln#748) is newer than that layer. Each sha256 below is the
-# x86_64-linux line of the release's SHA256SUMS.txt, after `cosign verify-blob`
-# against the tag's release-workflow identity; both match GitHub's recorded
-# asset digests. The cases need no coqc output: an empty audit output
-# makes `check` exit 1 (declared 101, audited 0) and `ledger` exit 0.
+# goes through `meld fuse --reproducible` first. Both tools are pinned to
+# covalent layer 2026.11.33 (sha256:b992dfa06750914119dc50519be3f41bb74beb214043315258c5323f61ee51de,
+# kiln 0.9.1 and meld 0.73.0): each *_BIN_SHA256 is that layer's signed digest of
+# the x86_64-unknown-linux-gnu tool binary (`varve inspect --layer 2026.11.33
+# --json`), and the extracted binary must match it. The layer's meld is the
+# static (musl) build, kiln the glibc one, so those are the tarballs fetched;
+# each tarball is also checked against its release SHA256SUMS.txt line, which
+# passed `cosign verify-blob` against the tag's release-workflow identity.
+# The cases need no coqc output: an empty audit output makes `check` exit 1
+# (declared 101, audited 0) and `ledger` exit 0.
 
 on:
   push:
@@ -35,30 +38,37 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
+      COVALENT_LAYER: "2026.11.33"
       KILN_TAG: v0.9.1
-      KILN_SHA256: 2be8b0c9f06287a658e7be6bd51434639e5d382e58f2f4ec20b701bcc5c87af5
-      MELD_TAG: v0.71.0
-      MELD_SHA256: 01a7c612f39bbfa3e02309fb1af001012c4fac1941e536bf4486b911ba3dca2c
+      KILN_ASSET_SUFFIX: x86_64-unknown-linux-gnu
+      KILN_TAR_SHA256: 2be8b0c9f06287a658e7be6bd51434639e5d382e58f2f4ec20b701bcc5c87af5
+      KILN_BIN_SHA256: a0d0f41bd5bf411aa560caeceec9b843948d968bb8c0d850a91c2f5615ec332e
+      MELD_TAG: v0.73.0
+      MELD_ASSET_SUFFIX: x86_64-unknown-linux-musl
+      MELD_TAR_SHA256: feb00a6d30d544a62f290c415c4889ef18bd080b80e096afdf22938d2691f9fe
+      MELD_BIN_SHA256: e3b34eca461e57c6497ebdab7bf675d29dbd7f4739e40cf54c8a0d6e88562960
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.0
           targets: wasm32-wasip2
-      - name: Install kiln and meld (sha256-pinned)
+      - name: Install kiln and meld (covalent layer digests)
         run: |
           set -euo pipefail
           K="$RUNNER_TEMP/k"; mkdir -p "$K/bin"
           fetch() {
-            local repo=$1 tag=$2 sha=$3
-            local asset="$repo-$tag-x86_64-unknown-linux-gnu.tar.gz"
+            local repo=$1 tag=$2 suffix=$3 tar_sha=$4 bin_sha=$5
+            local asset="$repo-$tag-$suffix.tar.gz"
             curl -fsSL --retry 3 -o "$K/$asset" "https://github.com/pulseengine/$repo/releases/download/$tag/$asset"
-            echo "$sha  $K/$asset" | sha256sum -c -
+            echo "$tar_sha  $K/$asset" | sha256sum -c -
             mkdir -p "$K/$repo" && tar xzf "$K/$asset" -C "$K/$repo"
-            install -m 0755 "$(find "$K/$repo" -type f -name "$repo" -perm -u+x | head -1)" "$K/bin/$repo"
+            local bin; bin=$(find "$K/$repo" -type f -name "$repo" -perm -u+x | head -1)
+            echo "$bin_sha  $bin" | sha256sum -c - || { echo "::error::$repo binary does not match covalent layer $COVALENT_LAYER"; exit 1; }
+            install -m 0755 "$bin" "$K/bin/$repo"
           }
-          fetch kiln "$KILN_TAG" "$KILN_SHA256"
-          fetch meld "$MELD_TAG" "$MELD_SHA256"
+          fetch kiln "$KILN_TAG" "$KILN_ASSET_SUFFIX" "$KILN_TAR_SHA256" "$KILN_BIN_SHA256"
+          fetch meld "$MELD_TAG" "$MELD_ASSET_SUFFIX" "$MELD_TAR_SHA256" "$MELD_BIN_SHA256"
           echo "$K/bin" >> "$GITHUB_PATH"
           "$K/bin/kiln" --version
           "$K/bin/meld" --version
