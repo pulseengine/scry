@@ -112,7 +112,7 @@ sha2 = { version = "0.10", default-features = false }
 # advisories) with no fix reachable on the 0.13 line. scry-host-tests never
 # configures a module cache. Keep this list in sync with wasmtime's
 # `default` on every wasmtime bump.
-wasmtime = { version = "50", default-features = false, features = [
+wasmtime = { version = "51", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
