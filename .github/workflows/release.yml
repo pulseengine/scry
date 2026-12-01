@@ -267,7 +267,7 @@ jobs:
         # cache that already held the nix-fetched repo — a fragile
         # accident that broke the moment a BUILD.bazel / Cargo.lock
         # change rotated the cache key (v0.7.0).
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=channel:nixos-unstable
 
@@ -353,7 +353,7 @@ jobs:
       # with, and a missing bundle fails the job before anything is signed.
       - name: Generate rivet compliance evidence
         id: compliance
-        uses: pulseengine/rivet/.github/actions/compliance@a712e840b213825922066021e526968bec9a3e72 # v0.42.2
+        uses: pulseengine/rivet/.github/actions/compliance@3422f42e8461b17ec08dcfb6be215535cc9ede38 # v0.43.3
         with:
           # Same version as ci.yml's rivet jobs (tools/ci/install-release-bin.sh
           # rivet rivet v0.42.2); bump both together (rivet#1113: this input can
@@ -629,7 +629,7 @@ jobs:
 
       - name: Build evidence bundle (witness compliance action)
         id: evidence
-        uses: pulseengine/witness/.github/actions/compliance@ec194d44fbf455b9448fd8e0d797cb0223798ad1 # v0.46.0
+        uses: pulseengine/witness/.github/actions/compliance@06fe373e14d6fe1777ffa18954014c4abe208945 # v0.46.2
         with:
           report-label: ${{ env.VERSION }}
           run-json: crates/scry-mcdc/evidence/run.json
