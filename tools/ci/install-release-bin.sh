@@ -4,7 +4,7 @@
 # self-hosted `light` runners, which must not compile tools from source.
 #
 # Usage: tools/ci/install-release-bin.sh <repo> <binary> <tag>
-#   e.g. tools/ci/install-release-bin.sh rivet rivet v0.42.2
+#   e.g. tools/ci/install-release-bin.sh rivet rivet v0.43.3
 set -euo pipefail
 
 repo=$1 bin=$2 tag=$3

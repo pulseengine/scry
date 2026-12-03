@@ -247,7 +247,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install rivet (release binary)
-        run: tools/ci/install-release-bin.sh rivet rivet v0.42.2
+        run: tools/ci/install-release-bin.sh rivet rivet v0.43.3
       - name: rivet validate
         run: rivet validate
       # The release job's compliance bundle runs these exports and now fails
@@ -328,7 +328,7 @@ jobs:
           # origin/main..HEAD cannot resolve on a shallow clone.
           fetch-depth: 0
       - name: Install rivet (release binary)
-        run: tools/ci/install-release-bin.sh rivet rivet v0.42.2
+        run: tools/ci/install-release-bin.sh rivet rivet v0.43.3
       - name: Guard — every code commit links an artifact that RESOLVES
         run: |
           python3 tools/check-commit-trailers.py --self-test
