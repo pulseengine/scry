@@ -56,7 +56,7 @@ jobs:
           fetch-depth: 1
 
       - name: Install rivet (release binary)
-        run: head/tools/ci/install-release-bin.sh rivet rivet v0.42.2
+        run: head/tools/ci/install-release-bin.sh rivet rivet v0.43.3
 
       - name: Validate head
         working-directory: head

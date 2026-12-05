@@ -356,9 +356,9 @@ jobs:
         uses: pulseengine/rivet/.github/actions/compliance@3422f42e8461b17ec08dcfb6be215535cc9ede38 # v0.43.3
         with:
           # Same version as ci.yml's rivet jobs (tools/ci/install-release-bin.sh
-          # rivet rivet v0.42.2); bump both together (rivet#1113: this input can
+          # rivet rivet v0.43.3); bump both together (rivet#1113: this input can
           # silently freeze).
-          rivet-version: v0.42.2
+          rivet-version: v0.43.3
           theme: dark
           archive: 'true'
           archive-name: scry-${{ env.BARE_VERSION }}-compliance-evidence
