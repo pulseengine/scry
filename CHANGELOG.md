@@ -9,6 +9,11 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Schema `scry/safe-accesses/v2`** (`contracts/scry-safe-accesses-v2.schema.json`,
+  #114). It fixes `pc` as the index among all operators in the body, `nop`
+  included. scry does not write this file yet (FEAT-069); loom is the producer
+  and synth the reader. `artifacts/seams.yaml` records the agreement.
+
 - **proof-audit runs as a WASI component in CI** (FEAT-105). The Rocq job
   builds `tools/proof-audit` for `wasm32-wasip2`, runs its 23 unit tests under
   wasmtime 50.0.3, and requires the component to match the native binary
