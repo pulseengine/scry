@@ -40,6 +40,8 @@ artifacts:
           decided_by: "owner (confirmed to scry by the pulseengine.eu coordinator, 2026-12-18)"
           date: "2026-12-17"
           ref: "factory-notice 20261217T131442-897c94 r1, option v2-schema"
-      open_questions:
-        - {q: "must a v2 reader refuse an entry whose op differs from the decoded operator at pc?", owner: pulseengine/synth}
+        - summary: "a v2 reader drops an entry whose op differs from the decoded operator at pc, with a warning and a count, and keeps that access's guard; the rest of the list still applies"
+          decided_by: "synth session, agreed by scry"
+          date: "2026-12-18"
+          ref: "synth RQ-93-SAFEOPNAME, planned for 0.93"
       ```

@@ -44,7 +44,7 @@
           "$ref": "#/$defs/u32"
         },
         "op": {
-          "description": "Mnemonic of the operator at pc, for example `i32.load8_u`.",
+          "description": "Mnemonic of the operator at pc, for example `i32.load8_u`. A consumer drops an entry whose op or width differs from the operator it finds at pc, and keeps that access's bounds check.",
           "type": "string",
           "pattern": "^(i32|i64|f32|f64|v128)\\.(load|store)[0-9a-z_]*$"
         },
