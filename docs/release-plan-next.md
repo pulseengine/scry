@@ -55,7 +55,7 @@ The checker's main findings, and what changed:
 |---|---|---|---|---|---|
 | FEAT-104 | v3.4.0 | O3 summary; no indicator moves | claim-check fails while the dossier or dashboard says "CI-gated" and the jobs are not | none needed (S) | none |
 | FEAT-105 | v3.5.0 | O3: scry 0 → 1 proof-carrying repo with required check + kernel audit + ledger | required in the live ruleset; reports on every PR; audit completeness (audited = declared theorems); planted `Axiom` and broken proof go red; ledger growth fails CI | median job > 30 min or > 1 flake in 20 runs: release-blocking on main instead, and scry does not count toward O3 | rules_rocq_rust; rules_verus fork branch unmerged |
-| FEAT-108 | v3.5.0 | O1: WCET bound (one of three numbers), Cortex-M, gale fixture, functions bounded from 3/31 to a target frozen after classification | synth accepts at least the target and rejects none of scry's hints; a planted too-small hint is rejected in CI | fewer than 3 of the 13 loops are counted loops | gale fixture; synth `--wcet-hints` (present in 0.90.0) |
+| FEAT-108 | v3.6.0 (was v3.5.0) | O1: WCET bound (one of three numbers), Cortex-M, gale fixture, functions bounded from 3/31 to a target frozen after classification | synth accepts at least the target and rejects none of scry's hints; a planted too-small hint is rejected in CI | fewer than 3 of the 13 loops are counted loops | gale fixture; synth `--wcet-hints` (present in 0.90.0) |
 | FEAT-109 | v3.5.0 | no indicator moves (O2 counts consumer repos) | every primary asset in the signed manifest; dry run with one asset dropped fails, per asset kind | none needed (S) | none |
 | FEAT-107 | v3.5.0 | no indicator moves; baseline on released components | native file-path run on relay's falcon-flight; budget gap is a named kind; at least 50% of functions finish; results re-derived in CI | under 50%: fails, REQ-007 gets no link; under 2% proven-safe: next release is precision work | relay release asset (component, 49,402 B); meld fuse; v3.4.0 native binaries |
 | FEAT-106 | v3.6.0 | O3 guard: ledger shrinks by 2 (or 0 on fallback); O3 count unchanged | mutants in i32_add/sub/mul turn the job red with no .v change; all five #210 transfers tested | 10-day time-box on i32_add fails: take the conformance fallback | rules_rocq_rust's rocq-of-rust path (unused so far) |
@@ -97,6 +97,10 @@ v3.5.0.
     completed (this change is that pull request), and the O3 release asset
     `north-star-input.O3.json`.
 - FEAT-107 and FEAT-108 not started.
+
+Update 2026-12-09: FEAT-108 moves from v3.5.0 to v3.6.0 by owner decision. Its
+kill criterion was met and not applied; the reasons are in the artifact.
+FEAT-081 stays in v3.5.0.
 
 ## Backlog effect
 
