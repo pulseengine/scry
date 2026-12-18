@@ -1,0 +1,47 @@
+# scry's seam store: one requirement per interface scry owns for another repo,
+# each holding its fenced `seam` block. seam-check reads this file from main.
+
+artifacts:
+
+  - id: REQ-SEAM-SAFE-ACCESSES
+    type: requirement
+    title: scry/safe-accesses schemas name the operator a proven-safe entry covers
+    status: approved
+    category: interface
+    tags: [seam]
+    links:
+      - type: traces-to
+        target: REQ-004
+    fields:
+      verification-criteria: crates/scry-host-tests/tests/safe_accesses.rs passes, and seam-check on this store exits 0 once it is on main
+    description: |
+      scry's promise to loom and synth about the list of memory accesses proven in bounds (scry#114). loom is the only producer today; scry's own exporter is FEAT-069, still proposed. An entry that names the wrong operator removes the bounds check from an unproven access.
+
+      ```seam
+      format: 1
+      seam: scry-synth-loom/safe-accesses
+      kind: wire
+      status: decided
+      provider:
+        repo: pulseengine/scry
+        promise: "owns the scry/safe-accesses schemas. v1 keeps its published meaning. In v2, pc is the 0-based index of the operator among every operator wasmparser's OperatorsReader yields for the function body, nop and the final end included"
+        guard: crates/scry-host-tests/tests/safe_accesses.rs
+      consumers:
+        - repo: pulseengine/synth
+          binding: "reads the list with --proven-safe; accepts v1 today and plans v2 for 0.93; refuses any other schema string whole and then elides no guard"
+        - repo: pulseengine/loom
+          binding: "the only producer today (loom optimize --proven-safe); its v1 lists leave out every function containing nop, its v2 lists include them"
+      interface:
+        - kind: file
+          path: contracts/scry-safe-accesses-v2.schema.json
+          symbols: ["scry/safe-accesses/v2"]
+      decisions:
+        - summary: "v1 lists stay as they are, with functions containing nop left out. scry/safe-accesses/v2 is a new schema whose pc is the raw operator index, nop counted, and it includes those functions. loom emits v2 on request; synth accepts v2 from 0.93; a v1-only reader refuses a v2 file whole"
+          decided_by: "owner (confirmed to scry by the pulseengine.eu coordinator, 2026-12-18)"
+          date: "2026-12-17"
+          ref: "factory-notice 20261217T131442-897c94 r1, option v2-schema"
+        - summary: "a v2 reader drops an entry whose op differs from the decoded operator at pc, with a warning and a count, and keeps that access's guard; the rest of the list still applies"
+          decided_by: "synth session, agreed by scry"
+          date: "2026-12-18"
+          ref: "synth RQ-93-SAFEOPNAME, planned for 0.93"
+      ```

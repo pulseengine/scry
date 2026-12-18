@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pulseengine.eu/scry-safe-accesses/v2",
+  "title": "scry/safe-accesses/v2",
+  "description": "Memory accesses of one core Wasm module that are proven in bounds, so a compiler may drop the software bounds check at exactly those sites. Soundness contract: (1) module_sha256 binds the list to one exact module; on a mismatch the consumer drops no check. (2) Every entry is proven against memory_min_bytes, the declared minimum size of memory 0; a memory never shrinks, so growth cannot invalidate an entry. (3) An access that is not listed is not proven; that does not mean it is unsafe. Difference from scry/safe-accesses/v1 (scry#114): v1 readers disagreed on whether pc counts `nop`, so v1 lists leave out functions containing `nop`; v2 fixes pc as the raw index and may list them. `producer` is required in v2. v1 is not renumbered. A consumer refuses a document whose schema string it does not know.",
+  "type": "object",
+  "required": ["schema", "producer", "module_sha256", "memory_min_bytes", "proven_safe"],
+  "additionalProperties": true,
+  "properties": {
+    "schema": { "const": "scry/safe-accesses/v2" },
+    "producer": {
+      "description": "Name and version of the tool that proved the entries, for example `loom 1.6.0`. Informational; not a trust decision.",
+      "type": "string",
+      "minLength": 1
+    },
+    "module_sha256": {
+      "description": "Lowercase hex SHA-256 of the exact module bytes the entries were proven on.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "memory_min_bytes": {
+      "description": "Declared minimum size of memory 0 in bytes: initial pages times page size. The module defines this memory itself and it is 32-bit.",
+      "$ref": "#/$defs/u32"
+    },
+    "proven_safe": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/site" }
+    }
+  },
+  "$defs": {
+    "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "site": {
+      "type": "object",
+      "required": ["func", "pc", "op", "width"],
+      "additionalProperties": true,
+      "properties": {
+        "func": {
+          "description": "Absolute function index: imported functions first, then defined functions.",
+          "$ref": "#/$defs/u32"
+        },
+        "pc": {
+          "description": "0-based index of the operator among every operator wasmparser's OperatorsReader yields for the function body, `nop` and the final `end` included. Local declarations are not operators and are not counted. It is not a byte offset and not an index into a decoder's filtered operator list.",
+          "$ref": "#/$defs/u32"
+        },
+        "op": {
+          "description": "Mnemonic of the operator at pc, for example `i32.load8_u`. A consumer drops an entry whose op or width differs from the operator it finds at pc, and keeps that access's bounds check.",
+          "type": "string",
+          "pattern": "^(i32|i64|f32|f64|v128)\\.(load|store)[0-9a-z_]*$"
+        },
+        "width": {
+          "description": "Number of bytes the access touches, so 1 for `i32.load8_u`.",
+          "enum": [1, 2, 4, 8, 16]
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "schema": "scry/safe-accesses/v2",
+      "producer": "example 1.0.0",
+      "module_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "memory_min_bytes": 65536,
+      "proven_safe": [{ "func": 1, "pc": 2, "op": "i32.load", "width": 4 }]
+    }
+  ]
+}

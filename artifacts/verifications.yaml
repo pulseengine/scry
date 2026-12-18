@@ -386,3 +386,20 @@ artifacts:
     links:
       - type: verifies
         target: REQ-019
+
+  - id: VER-016
+    type: verification
+    title: "REQ-SEAM-SAFE-ACCESSES: the v2 schema and the operator its pc names"
+    status: implemented
+    description: >
+      crates/scry-host-tests/tests/safe_accesses.rs accepts the published
+      example and rejects nine documents with one bad value and nine with one
+      missing field. On a module with a nop before two loads of the same width,
+      the example's pc names the first load by raw index, while an index that
+      skips nop names the second. The test does not run loom or synth.
+    tags: [dev-v, seam]
+    fields:
+      method: automated-test
+    links:
+      - type: verifies
+        target: REQ-SEAM-SAFE-ACCESSES
