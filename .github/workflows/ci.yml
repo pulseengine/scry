@@ -646,8 +646,8 @@ jobs:
       # `std::process::exit`, and the component must import `exit-with-code`.
       - name: proof-audit as a WASI component, identical to native (wasmtime)
         env:
-          WT_VERSION: "50.0.3"
-          WT_SHA256: c59133a9334e96eaca5e26f0d4c35199bfe43ab34049aa254ef4b47af1361476
+          WT_VERSION: "51.0.2"
+          WT_SHA256: e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP/component"; mkdir -p "$T"
