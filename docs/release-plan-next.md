@@ -98,9 +98,10 @@ v3.5.0.
     `north-star-input.O3.json`.
 - FEAT-107 and FEAT-108 not started.
 
-Update 2026-12-09: FEAT-108 moves from v3.5.0 to v3.6.0 by owner decision. Its
-kill criterion was met and not applied; the reasons are in the artifact.
-FEAT-081 stays in v3.5.0.
+Update 2026-12-09: the owner decided not to apply FEAT-108's kill criterion, which
+was met, and chose an option whose card said "FEAT-108 slips past v3.5.0". No
+target release was named; v3.6.0 is scry's reading and can move without a new
+decision. FEAT-081 stays in v3.5.0.
 
 ## Backlog effect
 
