@@ -158,8 +158,9 @@ interface analyzer {
     /// is exactly as before.
     record analysis-config {
         /// Maximum number of fixpoint iterations per loop header
-        /// before widening kicks in. Default if not set by the
-        /// caller: 3.
+        /// before widening kicks in, from 1 to 16; anything else is an
+        /// `invalid-config` error. Default if not set by the caller: 3.
+        /// With nested loops a higher value can take much longer.
         widening-threshold: option<u32>,
         /// Whether to emit diagnostics for unsupported instructions
         /// (default true). Useful to suppress noise in tests.

@@ -272,7 +272,8 @@ pub struct TaintPolicy {
 /// intervals / call-graph / stack / reachability results.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct AnalysisConfig {
-    /// Max fixpoint iterations per loop header before widening. Default 3.
+    /// Fixpoint iterations per loop header before widening, from 1 to
+    /// [`MAX_WIDENING_THRESHOLD`]. Default 3.
     pub widening_threshold: Option<u32>,
     /// Whether to emit diagnostics for unsupported instructions.
     pub emit_diagnostics: bool,
@@ -1338,6 +1339,8 @@ struct ModuleCtx<'a> {
     /// `defined_funcs`. `None` for a function whose summary could not
     /// be computed (it then defaults to the pessimistic `top` effect).
     summaries: &'a [Option<SummaryEntry>],
+    /// Fixpoint iterations at a loop header before it is widened.
+    widening_threshold: u32,
 }
 
 impl<'a> ModuleCtx<'a> {
@@ -1657,12 +1660,13 @@ pub fn analyze(
                 .to_string(),
         ));
     }
-    if let Some(threshold) = config.widening_threshold
-        && threshold == 0
-    {
-        return Err(AnalyzeError::InvalidConfig(
-            "widening-threshold must be >= 1".to_string(),
-        ));
+    let widening_threshold = config
+        .widening_threshold
+        .unwrap_or(DEFAULT_WIDENING_THRESHOLD);
+    if !(1..=MAX_WIDENING_THRESHOLD).contains(&widening_threshold) {
+        return Err(AnalyzeError::InvalidConfig(format!(
+            "widening-threshold must be from 1 to {MAX_WIDENING_THRESHOLD}, got {widening_threshold}"
+        )));
     }
 
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -2377,6 +2381,7 @@ pub fn analyze(
                 memory_is_64,
                 defined_funcs: &defined_funcs,
                 summaries: &summaries,
+                widening_threshold,
             };
             let func = &defined_funcs[defined];
             let init_locals = top_input_locals(func);
@@ -2427,6 +2432,7 @@ pub fn analyze(
         memory_is_64,
         defined_funcs: &defined_funcs,
         summaries: &summaries,
+        widening_threshold,
     };
 
     let mut points: Vec<ProgramPoint> = Vec::new();
@@ -4841,11 +4847,19 @@ fn region_write_set(ops: &[Operator<'_>], start: usize, end: usize) -> Vec<u32> 
     written
 }
 
-/// FEAT-016 slice-2a: max fixpoint iterations at a loop header before we
-/// widen (then a hard cap before widening straight to ⊤ for termination).
-/// Matches the analysis-config `widening-threshold` default (3).
-const LOOP_WIDEN_THRESHOLD: u32 = 3;
-const LOOP_ITER_CAP: u32 = 64;
+/// FEAT-016 slice-2a: fixpoint iterations at a loop header before we widen,
+/// when the caller does not say.
+const DEFAULT_WIDENING_THRESHOLD: u32 = 3;
+/// The largest widening threshold a caller may ask for. The analysis time grows
+/// with every level of nested loops, and faster with a higher threshold. This
+/// limit slows that growth; it does not bound the time.
+pub const MAX_WIDENING_THRESHOLD: u32 = 16;
+/// Iterations, counted from the first widening, before a loop header goes
+/// straight to ⊤ for termination.
+const WIDENING_ITER_CAP: u32 = 61;
+/// Iterations of the narrowing that follows. Fewer lose bounds in long chains of
+/// copies between locals; no test covers that, because one takes ten minutes.
+const NARROWING_ITER_CAP: u32 = 64;
 
 /// Per-local widening (FEAT-016 slice-2a). `widen(a, b)` over the interval
 /// domain (scry-interval, terminating ascending-chain); region/unknown keep
@@ -6094,7 +6108,7 @@ impl Interp<'_, '_> {
                     entry_poly.clone(),
                 ),
             };
-            if iter >= LOOP_WIDEN_THRESHOLD {
+            if iter >= self.module_ctx.widening_threshold {
                 next = widen_locals(&header, &next, &self.widen_thresholds);
                 next_oct = scry_octagon::widen(&header_oct, &next_oct);
                 next_mem = header_mem.widen(&next_mem);
@@ -6112,7 +6126,7 @@ impl Interp<'_, '_> {
             header_mem = next_mem;
             header_poly = next_poly;
             iter += 1;
-            if iter > LOOP_ITER_CAP {
+            if iter > self.module_ctx.widening_threshold + WIDENING_ITER_CAP {
                 // Termination safety net: widen every local + relation to ⊤.
                 header = header
                     .iter()
@@ -6160,7 +6174,7 @@ impl Interp<'_, '_> {
             header = narrowed;
             header_oct = narrowed_oct;
             narrow_iter += 1;
-            if narrow_iter > LOOP_ITER_CAP {
+            if narrow_iter > NARROWING_ITER_CAP {
                 break;
             }
         }
@@ -10822,6 +10836,62 @@ mod tests {
             "F passed as a funcref to an import can be called back ⇒ reachable; got {:?}",
             r.reachable_from_exports
         );
+    }
+
+    /// scry#213: the caller's widening threshold reaches the loop fixpoint and
+    /// the function summary. The value 7 needs a round per local to arrive in the
+    /// last one, which then keeps it, so widening too early loses the bound.
+    #[test]
+    fn issue213_widening_threshold_changes_the_loop_fixpoint() {
+        let run = |n: usize, widening_threshold| {
+            let mut wat = format!(
+                "(module (func (export \"f\") (param i32) (result i32) (local {}) (loop ",
+                "i32 ".repeat(n)
+            );
+            for k in (2..=n).rev() {
+                wat += &format!(
+                    "(block (br_if 0 (local.get 0)) (local.set {k} (local.get {})))",
+                    k - 1
+                );
+            }
+            wat += &format!(
+                "(local.set 1 (i32.add (i32.const 3) (i32.const 4))) (br_if 0 (local.get 0)))
+                 (local.get {n})))"
+            );
+            let config = AnalysisConfig {
+                widening_threshold,
+                ..Default::default()
+            };
+            analyze(wat::parse_str(&wat).unwrap(), config)
+        };
+        // Whether the last local keeps the bound 7, in the last program point
+        // and in the summary.
+        let keeps = |n: u32, threshold| {
+            let r = run(n as usize, threshold).unwrap();
+            let kept = |v: &AbstractValue| matches!(v, AbstractValue::I32Interval(i) if i.hi == 7);
+            let last = r.invariants.points.last().unwrap();
+            let point = last
+                .locals
+                .iter()
+                .any(|l| l.local_index == n && kept(&l.value));
+            (point, kept(&r.function_summaries[0].result_summary[0]))
+        };
+        // A threshold of t keeps a chain of t locals and no longer one.
+        for (t, threshold) in [
+            (3, None),
+            (2, Some(2)),
+            (3, Some(3)),
+            (4, Some(4)),
+            (8, Some(8)),
+            (MAX_WIDENING_THRESHOLD, Some(MAX_WIDENING_THRESHOLD)),
+        ] {
+            assert_eq!(keeps(t, threshold), (true, true), "{threshold:?}");
+            assert_eq!(keeps(t + 1, threshold), (false, false), "{threshold:?}");
+        }
+        for bad in [0, MAX_WIDENING_THRESHOLD + 1] {
+            let e = run(2, Some(bad)).unwrap_err();
+            assert!(matches!(e, AnalyzeError::InvalidConfig(_)), "{e:?}");
+        }
     }
 
     #[test]
