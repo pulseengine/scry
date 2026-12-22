@@ -443,8 +443,8 @@ pub struct AnalysisResult {
     pub function_meta: Vec<FunctionMeta>,
     /// FEAT-034: fusion premises scry determined for ITSELF by inspecting the
     /// module (verify-not-trust) — `bounded_memory` = no `memory.grow` anywhere
-    /// (linear memory is fixed), `closed_world` = no functional imports (no
-    /// external caller scry cannot see). These are scry's OWN sound facts,
+    /// (linear memory is fixed), `closed_world` = no functional imports
+    /// (the host can still call exports and change exported state). These are scry's OWN sound facts,
     /// independent of any meld-provided premise in `provenance.premises`; a
     /// consumer can rely on them because scry proved them. When a meld v3
     /// premise contradicts scry's verification (e.g. claims bounded_memory on a
