@@ -25,6 +25,13 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`widening-threshold` now has an effect** (#213). It was checked and then
+  ignored. Values above 16 are refused as `invalid-config`; the default stays 3.
+- **A malformed `component-provenance` section is always reported** (#216), not
+  only when the caller asks for diagnostics.
+- **README, dossier and contract texts say what exists** (#214, #220): loom does
+  not read scry's invariants yet, sigil does not sign analysis runs, and
+  `closed-world` only means that no function is imported.
 - **The compliance-evidence bundle is back and can no longer go missing
   silently.** v3.4.0 shipped without `scry-<v>-compliance-evidence.tar.gz`
   (v3.3.0 had it): the release step ran rivet 0.22.0, which does not know the
