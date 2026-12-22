@@ -162,8 +162,9 @@ interface analyzer {
         /// `invalid-config` error. Default if not set by the caller: 3.
         /// With nested loops a higher value can take much longer.
         widening-threshold: option<u32>,
-        /// Whether to emit diagnostics for unsupported instructions
-        /// (default true). Useful to suppress noise in tests.
+        /// Whether to emit diagnostics for unsupported instructions.
+        /// A malformed `component-provenance` section is reported
+        /// either way.
         emit-diagnostics: bool,
         /// Optional information-flow policy (FEAT-009). `none` disables
         /// the taint domain (default, fully backward-compatible).

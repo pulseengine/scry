@@ -276,6 +276,7 @@ pub struct AnalysisConfig {
     /// [`MAX_WIDENING_THRESHOLD`]. Default 3.
     pub widening_threshold: Option<u32>,
     /// Whether to emit diagnostics for unsupported instructions.
+    /// A malformed `component-provenance` section is reported either way.
     pub emit_diagnostics: bool,
     /// Optional information-flow policy (FEAT-009). `None` disables taint.
     pub taint_policy: Option<TaintPolicy>,
@@ -2113,17 +2114,15 @@ pub fn analyze(
                     match scry_provenance::decode(reader.data()) {
                         Ok(section) => provenance_section = Some(section),
                         Err(e) => {
-                            if config.emit_diagnostics {
-                                diagnostics.push(Diagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    func_index: 0,
-                                    pc: 0,
-                                    message: format!(
-                                        "component-provenance section present but malformed: \
-                                             {e}; FEAT-002 projection disabled for this module"
-                                    ),
-                                });
-                            }
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                func_index: 0,
+                                pc: 0,
+                                message: format!(
+                                    "component-provenance section present but malformed: \
+                                         {e}; FEAT-002 projection disabled for this module"
+                                ),
+                            });
                         }
                     }
                 }
@@ -10891,6 +10890,28 @@ mod tests {
         for bad in [0, MAX_WIDENING_THRESHOLD + 1] {
             let e = run(2, Some(bad)).unwrap_err();
             assert!(matches!(e, AnalyzeError::InvalidConfig(_)), "{e:?}");
+        }
+    }
+
+    /// scry#216: a provenance section that is there but broken is reported, also
+    /// to a caller who did not ask for diagnostics. An absent one is not.
+    #[test]
+    fn issue216_malformed_provenance_is_always_reported() {
+        let warned = |custom: &str, emit_diagnostics| {
+            let wasm = wat::parse_str(format!("(module {custom} (func))")).unwrap();
+            let config = AnalysisConfig {
+                emit_diagnostics,
+                ..Default::default()
+            };
+            let r = analyze(wasm, config).unwrap();
+            assert!(r.provenance.is_none());
+            r.diagnostics
+                .iter()
+                .any(|d| d.message.contains("malformed"))
+        };
+        for emit in [false, true] {
+            assert!(warned("(@custom \"component-provenance\" \"bad\")", emit));
+            assert!(!warned("", emit));
         }
     }
 
