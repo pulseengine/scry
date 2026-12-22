@@ -429,6 +429,44 @@ mod tests {
         }
     }
 
+    /// `i32.sub` and `i32.mul` as Wasm computes them, over a sweep around zero
+    /// and around both ends of the range, where the result wraps.
+    #[test]
+    fn i32_sub_and_mul_are_sound() {
+        let (min, max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+        let values: Vec<i64> = (-5..=5).chain(min..=min + 2).chain(max - 2..=max).collect();
+        let intervals: Vec<Interval> = values
+            .iter()
+            .flat_map(|&lo| values.iter().map(move |&hi| Interval { lo, hi }))
+            .filter(|i| i.lo <= i.hi)
+            .collect();
+        for &a in &intervals {
+            for &b in &intervals {
+                let (sub, mul) = (i32_sub(a, b), i32_mul(a, b));
+                for &x in values.iter().filter(|&&x| gamma(a, x)) {
+                    for &y in values.iter().filter(|&&y| gamma(b, y)) {
+                        let (x, y) = (x as i32, y as i32);
+                        assert!(
+                            gamma(sub, x.wrapping_sub(y).into()),
+                            "{a:?} - {b:?}: {x} {y}"
+                        );
+                        assert!(
+                            gamma(mul, x.wrapping_mul(y).into()),
+                            "{a:?} * {b:?}: {x} {y}"
+                        );
+                    }
+                }
+            }
+        }
+        // One below the smallest number wraps to the largest.
+        let below = i32_mul(constant_i32(-3), constant_i32(715_827_883));
+        assert!(gamma(below, max), "{below:?}");
+        // And exact where nothing wraps, so that the top element does not pass.
+        let of = |lo, hi| Interval { lo, hi };
+        assert_eq!(i32_sub(of(1, 3), of(-2, 5)), of(-4, 5));
+        assert_eq!(i32_mul(of(-3, 2), of(-4, 5)), of(-15, 12));
+    }
+
     #[test]
     fn join_is_upper_bound() {
         let a = Interval { lo: 1, hi: 3 };

@@ -407,6 +407,23 @@ mod tests {
         all_points().into_iter().filter(|v| p.contains(v)).collect()
     }
 
+    /// No point of a pentagon lies above its bound, and an unknown variable has
+    /// none.
+    #[test]
+    fn upper_bound_bounds_every_point() {
+        for p in sample_pentagons() {
+            for v in gamma(&p) {
+                for (i, x) in v.iter().enumerate() {
+                    assert!(*x <= p.upper_bound(i), "{v:?} in {p:?}");
+                }
+            }
+            assert_eq!(p.upper_bound(p.n()), INF);
+        }
+        let mut p = Pentagon::top(2);
+        p.set_interval(0, 0, 2);
+        assert_eq!((p.upper_bound(0), p.upper_bound(1)), (2, INF));
+    }
+
     #[test]
     fn gamma_sweep_join_is_upper_bound() {
         let ps = sample_pentagons();
