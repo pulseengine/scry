@@ -1982,7 +1982,7 @@ one-shot artifact. The shipped analyzer artifact is behaviour-identical
   per decision and per gap row, each rendering the truth table — uploaded as
   the `scry-mcdc-viz` CI artifact and GitHub-Pages-deployable. The witness
   philosophy ("the truth table is the artifact, not the percentage") made
-  inspectable. Aggregate counts are committed as `evidence/viz-summary.json`.
+  inspectable. Aggregate counts are written to `evidence/viz-summary.json`.
 
 ### Falsification statement
 
@@ -2076,7 +2076,8 @@ MC/DC truth table over the **real** transfer functions driven by the
   DD-012) so each keeps a standalone DWARF decision cluster for witness's
   reconstruction. The MC/DC predicate body (`witness-mcdc/v3`) is produced
   by `witness predicate --kind mcdc` for sigil to sign at release; the
-  canonical truth table ships at `crates/scry-mcdc/evidence/report.json`.
+  truth table was committed at `crates/scry-mcdc/evidence/report.json`; since
+  scry#235 only the release asset `scry-<v>-mcdc-evidence.tar.gz` counts.
 
 ### Known limitations
 

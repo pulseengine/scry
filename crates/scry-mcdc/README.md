@@ -42,10 +42,13 @@ Builds the harness to `wasm32-wasip1` (debug=2, opt-level=1 — the wasi-sdk
 linker preserves the DWARF line rows witness clusters into source-level
 decisions, which the `wasm32-unknown-unknown` linker drops under inlining),
 then `witness instrument` → `run --invoke-all` → `report --format mcdc`.
-Read `evidence/report.json` (the canonical `witness-mcdc/v3` truth table) for
+Read `evidence/report.json` (the `witness-mcdc/v3` truth table of your run) for
 the authoritative gap rows — not the human stdout.
 
-## Result (witness-mcdc/v3, witness 0.28.x; evidence/report.json)
+## Result at v1.2 (witness-mcdc/v3, witness 0.28.x)
+
+These are the numbers of v1.2. For current ones see the evidence archive of the
+latest release.
 
 The pipeline runs end-to-end over the **real** analyzer core and the **real**
 corpus. witness reconstructs **662 source-level decisions** and proves
@@ -117,8 +120,8 @@ HTML site** (one overview page + one page per decision + one per gap row, with
 the truth table rendered per decision). It's browseable from `file://` and
 deployable to GitHub Pages; CI uploads it as the `scry-mcdc-viz` artifact. The
 witness philosophy — *the truth table is the artifact, not the percentage* —
-made inspectable. The aggregate counts witness-viz emits are committed as
-`evidence/viz-summary.json` (a small, diffable snapshot). To browse the live
+made inspectable. The aggregate counts witness-viz emits land in
+`evidence/viz-summary.json`. To browse the live
 HTMX version instead: `witness viz --reports-dir <dir-of-report+manifest>`.
 
 (`--source-root` is passed so Decision/Gap pages *can* show ±5-line source
@@ -128,9 +131,12 @@ regardless.)
 
 ## Evidence artifacts (`evidence/`)
 
+Every run writes these files and git ignores them. The measurement to cite is
+the release asset `scry-vX.Y.Z-mcdc-evidence.tar.gz`, which CI builds and signs.
+
 | file | what |
 |------|------|
-| `report.json` | canonical MC/DC truth table (`witness-mcdc/v3`) — committed |
-| `viz-summary.json` | witness-viz aggregate counts (proved / full-MC/DC / gap / dead + pages) — committed, small, diffable |
-| `mcdc-predicate.json` | unwrapped in-toto Statement (`witness-mcdc/v3`) carrying the truth tables + a sha256 binding to the report — the FEAT-014 AC#2 coverage-predicate body, which sigil wraps + signs at release time. Regenerate with `witness predicate --run evidence/run.json --module evidence/scry-mcdc.instrumented.wasm --kind mcdc` (gitignored — large + regenerable) |
-| `run.json`, `*.instrumented.wasm`, `*.witness.json` | regenerable intermediates (gitignored) |
+| `report.json` | canonical MC/DC truth table (`witness-mcdc/v3`) |
+| `viz-summary.json` | witness-viz aggregate counts (proved / full-MC/DC / gap / dead + pages) |
+| `mcdc-predicate.json` | unwrapped in-toto Statement (`witness-mcdc/v3`) carrying the truth tables + a sha256 binding to the report — the FEAT-014 AC#2 coverage-predicate body. Nothing signs it yet (REQ-005). Regenerate with `witness predicate --run evidence/run.json --module evidence/scry-mcdc.instrumented.wasm --kind mcdc` |
+| `run.json`, `*.instrumented.wasm`, `*.witness.json` | intermediates |
