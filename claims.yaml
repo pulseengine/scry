@@ -99,6 +99,21 @@ claims:
         glob: ['proofs/rocq/**/*.v']
         max: 0
 
+  # ── Rocq proof count ──────────────────────────────────────────────────────
+  # `\A` matches once per file, so this counts files.
+  - id: ROCQ-20
+    doc: README.md
+    text: "20 `.v` proofs"
+    evidence:
+      - kind: count-min
+        pattern: '\A'
+        glob: ['proofs/rocq/*.v']
+        min: 20
+      - kind: count-max
+        pattern: '\A'
+        glob: ['proofs/rocq/*.v']
+        max: 20
+
   # ── Published-crate count ─────────────────────────────────────────────────
   # "13 pure scry-sai-* crates". Re-counted from the publish manifest; add a
   # 14th crate and forget the README → 14 > 13 → red.

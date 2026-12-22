@@ -94,10 +94,10 @@ per DO-330 Table T-0/T-1 (tool operational requirements & verification):
 >   `dlmalloc` (scry#117). The gate is real; what it is a gate *on* is narrower
 >   than "scry's decisions".
 >
-> The package list is now enumerated in `ci.yml` and bound by the `claim-check`
-> gate (`claims.yaml`), so this specific drift cannot recur silently: adding a
-> crate without adding it to CI fails the build, and changing the CI scope
-> without updating this note fails `claim-check`.
+> The package list is now enumerated in `ci.yml`. `tools/check-gate-coverage.py`
+> fails the build when a publishable crate is missing from it. Nothing checks
+> this note against the CI scope, except the two `bazel test` targets
+> (`claims.yaml`).
 
 ## 4. Mechanized-soundness inventory (the credit basis)
 
@@ -120,6 +120,9 @@ the required `Rocq Formal Proofs` CI job on every pull request and push to main
 | `Pentagon.v` | pentagon join/order/close soundness | FEAT-044 |
 | `Float.v` | float-interval **lattice** soundness (join/order/meet) | FEAT-047 |
 | **`WrapAdd.v`** | **`i32.add` sound vs the OFFICIAL two's-complement wrapping semantics, incl. the wrap case** | FEAT-048 |
+| `Segment.v` | linear-memory segments: join, order, strong and weak store, load | FEAT-058 |
+| `Poly.v` | polyhedra **lattice** laws only (entailment and hull are tested, not proved) | FEAT-057 |
+| `ObligationId.v` | when an obligation's identity survives an edit, with a counterexample | FEAT-064 |
 | `Handle.v` | affine handle-state lattice + drop/use transition soundness | FEAT-049 |
 | `proofs/verus/join_proofs.rs` | interval join commutative + bottom-identity **up to γ** (semantic) | FEAT-012 |
 
