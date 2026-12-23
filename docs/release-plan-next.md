@@ -103,6 +103,16 @@ was met, and chose an option whose card said "FEAT-108 slips past v3.5.0". No
 target release was named; v3.6.0 is scry's reading and can move without a new
 decision. FEAT-081 stays in v3.5.0.
 
+Update 2026-12-23: the owner put three releases first (`artifacts/roadmap-v4.yaml`):
+
+1. v4.0.0 removes statements scry can't back up and reports no stack sizes. It
+   needs a fresh independent review of the exact commit.
+2. v4.1.0 brings stack sizes back, only after a review that passes.
+3. v4.2.0 follows both sides of an if/else (FEAT-095, moved from v3.5.0).
+
+The other items of v3.5.0 and v3.6.0 keep their labels until the owner decides
+where they go; neither number can be released after v4.0.0.
+
 ## Backlog effect
 
 Unconditional closures if the scheduled items land: #207, #210, #212, #135,
