@@ -1264,11 +1264,21 @@ mod tests {
 
     #[test]
     fn shifts_sound() {
-        for xs in [vec![0xF0u64, 0xF8], vec![3, 7, 11], vec![0x81, 0xC0]] {
+        // A known value shifts to a known value, with its sign.
+        for (x, want) in [(0x90u64, 0xE4u64), (0x50, 0x14)] {
+            assert_eq!(alpha(&[x]).shr_s(2, W).kb, alpha(&[want]).kb);
+        }
+        for xs in [
+            vec![0xF0u64, 0xF8],
+            vec![3, 7, 11],
+            vec![0x81, 0xC0],
+            vec![0x01, 0x81],
+        ] {
             let a = alpha(&xs);
             for s in 0u32..W {
                 let shl = a.shl(s, W);
                 let shru = a.shr_u(s, W);
+                let shrs = a.shr_s(s, W);
                 for x in 0u64..256 {
                     if !a.contains(x, W) {
                         continue;
@@ -1279,6 +1289,11 @@ mod tests {
                     assert!(
                         shru.contains(r, W),
                         "shr_u unsound: {x}>>{s}={r} ∉ {shru:?}"
+                    );
+                    let r = (x as u8 as i8 >> s) as u8 as u64;
+                    assert!(
+                        shrs.contains(r, W),
+                        "shr_s unsound: {x}>>{s}={r} ∉ {shrs:?}"
                     );
                 }
             }
@@ -1477,6 +1492,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Where a guard says `sub` or `mul` cannot wrap, no pair of values does.
+    #[test]
+    fn sub_and_mul_wrap_free_guards_are_sound() {
+        let sets = [
+            vec![1u64, 2, 4, 8],
+            vec![15, 16],
+            vec![200, 255],
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![16],
+        ];
+        let (mut claimed, mut refused) = (0, 0);
+        for a in sets.iter().map(|s| alpha(s)) {
+            for b in sets.iter().map(|s| alpha(s)) {
+                let (sub, mul) = (a.sub_wrap_free(&b, W), a.mul_wrap_free(&b, W));
+                for free in [sub, mul] {
+                    *(if free { &mut claimed } else { &mut refused }) += 1;
+                }
+                for x in (0u64..256).filter(|&x| a.contains(x, W)) {
+                    for y in (0u64..256).filter(|&y| b.contains(y, W)) {
+                        assert!(!sub || x >= y, "{x} - {y} wraps: {a:?} {b:?}");
+                        assert!(!mul || x * y < 256, "{x} * {y} wraps: {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+        assert!(
+            claimed > 5 && refused > 5,
+            "{claimed} claimed, {refused} refused"
+        );
     }
 
     /// Clean-room regression: `Cong::meet` must be the EXACT intersection and

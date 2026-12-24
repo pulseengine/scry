@@ -67,12 +67,17 @@ claims:
         min: 1
       # And the claim that CI runs NO OTHER bazel test tree: if a third appears,
       # the dossier row naming exactly two becomes stale and must be updated.
-      # Matched on the INVOCATION form: a comment mentioning a bazel target is
-      # not a gate, and counting one made this predicate measure prose.
+      # Counts lines, comments aside, that call `bazel test` or `bazelisk test`,
+      # also inside a `run: |` block and with options before `test`.
       - kind: count-max
-        pattern: 'run: bazel test //'
+        pattern: '(?m)^[^#\n]*\bbazel(?:isk)?\b[^#\n|&;]*\stest\s'
         glob: ['.github/workflows/*.yml']
         max: 2
+      # And neither call names a second target.
+      - kind: count-max
+        pattern: 'bazel test //\S+[^\n]*\s//'
+        glob: ['.github/workflows/*.yml']
+        max: 0
 
   # ── Admit-free proofs ─────────────────────────────────────────────────────
   # The README claims 0 Admitted/admit/Axiom across the Rocq proofs. Re-counted
@@ -93,6 +98,21 @@ claims:
         pattern: '\badmit\s*\.'
         glob: ['proofs/rocq/**/*.v']
         max: 0
+
+  # ── Rocq proof count ──────────────────────────────────────────────────────
+  # `\A` matches once per file, so this counts files.
+  - id: ROCQ-20
+    doc: README.md
+    text: "20 `.v` proofs"
+    evidence:
+      - kind: count-min
+        pattern: '\A'
+        glob: ['proofs/rocq/*.v']
+        min: 20
+      - kind: count-max
+        pattern: '\A'
+        glob: ['proofs/rocq/*.v']
+        max: 20
 
   # ── Published-crate count ─────────────────────────────────────────────────
   # "13 pure scry-sai-* crates". Re-counted from the publish manifest; add a

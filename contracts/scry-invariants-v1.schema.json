@@ -336,7 +336,7 @@
         },
         "closed-world": {
           "type": "boolean",
-          "description": "All cross-component imports internalised → no external mutation between components."
+          "description": "In `component-provenance`: meld says it internalised all cross-component imports. In `verified-premises`: scry saw no imported function. Neither rules out that the host changes an imported or exported memory, table or global."
         }
       }
     },

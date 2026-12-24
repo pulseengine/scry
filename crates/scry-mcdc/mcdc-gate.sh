@@ -37,6 +37,11 @@ command -v "$VIZ" >/dev/null 2>&1 || { echo "witness-viz binary not found: $VIZ"
 
 rustup target add wasm32-wasip1 >/dev/null 2>&1 || true
 
+# The one native test: every fixture is analysed without a panic, each with one
+# configuration.
+echo "== native test =="
+cargo test --locked
+
 echo "== build harness (wasm32-wasip1, debug=2) =="
 cargo build --locked --release --target wasm32-wasip1
 WASM="target/wasm32-wasip1/release/scry_mcdc.wasm"

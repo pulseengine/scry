@@ -98,8 +98,8 @@ The WIT `variant abstract-value` becomes a `oneOf` discriminated on `"kind"`:
 
 Every object in the contract is closed (`"additionalProperties": false`), so loom
 gets a tight contract: unknown fields are a hard validation error rather than a
-silently-ignored extension. The one deliberately optional field is top-level
-`diagnostics`, which loom does not consume.
+silently-ignored extension. Three top-level fields are optional: `diagnostics`,
+`provenance` and `taint-findings`.
 
 ## Rationale: each invariant kind maps to the loom transform it unlocks
 

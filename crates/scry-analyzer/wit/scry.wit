@@ -158,11 +158,13 @@ interface analyzer {
     /// is exactly as before.
     record analysis-config {
         /// Maximum number of fixpoint iterations per loop header
-        /// before widening kicks in. Default if not set by the
-        /// caller: 3.
+        /// before widening kicks in, from 1 to 16; anything else is an
+        /// `invalid-config` error. Default if not set by the caller: 3.
+        /// With nested loops a higher value can take much longer.
         widening-threshold: option<u32>,
-        /// Whether to emit diagnostics for unsupported instructions
-        /// (default true). Useful to suppress noise in tests.
+        /// Whether to emit diagnostics for unsupported instructions.
+        /// A malformed `component-provenance` section is reported
+        /// either way.
         emit-diagnostics: bool,
         /// Optional information-flow policy (FEAT-009). `none` disables
         /// the taint domain (default, fully backward-compatible).
@@ -299,8 +301,10 @@ interface analyzer {
     record fusion-premises {
         /// No `memory.grow` in the fused core → fixed linear memory.
         bounded-memory: bool,
-        /// All cross-component imports internalised → no external
-        /// mutation of fused state between components.
+        /// In `component-provenance`: meld says it internalised all
+        /// cross-component imports. In `verified-premises`: scry saw no
+        /// imported function. Neither rules out that the host changes an
+        /// imported or exported memory, table or global.
         closed-world: bool,
     }
 

@@ -887,8 +887,8 @@ artifacts:
       are NAMED in crates/scry-mcdc/README.md with their closing approach
       (per-instance vectors / OR-guard split). AC#2: the signable in-toto
       MC/DC predicate body (witness-mcdc/v3) is produced by `witness
-      predicate --kind mcdc`; sigil wraps+signs it at release time. The
-      canonical truth table ships at crates/scry-mcdc/evidence/report.json.
+      predicate --kind mcdc`; nothing signs it yet (REQ-005). The truth table
+      to cite is in the release asset scry-<v>-mcdc-evidence.tar.gz.
     tags: [reality, structural-coverage, mcdc, witness, v1.2]
     fields:
       phase: phase-2

@@ -9,11 +9,12 @@ technique-class gap — sound static analysis — that PulseEngine's existing
 deductive-proof and bounded-model-checking layers do not staff.
 
 > scry is part of the [PulseEngine](https://pulseengine.eu) verification
-> chain. it consumes meld's fused output, feeds invariants to
-> [loom](https://github.com/pulseengine/loom)'s optimizer, and produces
-> [sigil](https://github.com/pulseengine/sigil)-signed in-toto evidence
-> that [rivet](https://github.com/pulseengine/rivet) links back to
-> requirements.
+> chain. it reads the modules meld fuses. two links are planned, not built:
+> [loom](https://github.com/pulseengine/loom)'s optimizer using scry's
+> invariants, and [sigil](https://github.com/pulseengine/sigil)-signed
+> evidence per analysis run that
+> [rivet](https://github.com/pulseengine/rivet) links back to requirements
+> (REQ-005).
 
 ## tagline
 
@@ -44,12 +45,10 @@ deductive-proof and bounded-model-checking layers do not staff.
   `component-provenance` custom section so scry can project the
   Component-Model invariants onto fused-module locations for loom,
   witness, and the sigil/rivet evidence chain (DD-002).
-- **a reusable lattice library**. the abstract domains (interval,
-  region-memory, reachability, taint, capability, resource-lifetime)
-  ship as a separate crate (`wasm-lattice`) reusable by
-  [witness](https://github.com/pulseengine/witness) for coverage-gap
-  prediction and [synth](https://github.com/pulseengine/synth) for
-  ARM/RISC-V codegen invariant generation.
+- **reusable domain libraries**. the abstract domains (interval, bits,
+  octagon, taint and others) are published as separate `scry-sai-*` crates.
+  [synth](https://github.com/pulseengine/synth) uses the analyzer crate,
+  `scry-sai-core`, in its tests.
 - **six safety domains, one chain**. evidence scry produces earns
   credit in DO-178C/DO-333 (avionics), ISO 26262-6 §9 (automotive
   ASIL-D), IEC 61508-3 Annex B (general FS), IEC 62304 (medical
@@ -77,7 +76,7 @@ ranked remediation guidance + a structured `guidance.json`; and a GitHub Pages
 Soundness evidence is **scoped, not flattened** (mirrors the dashboard's Scope &
 limitations block):
 
-- **Mechanized (Rocq, admit-free):** 19 `.v` proofs, **0 `Admitted` / `admit` /
+- **Mechanized (Rocq, admit-free):** 20 `.v` proofs, **0 `Admitted` / `admit` /
   `Axiom`** — the domain lattices + core transfers, incl. `i32.add` vs the
   OFFICIAL two's-complement wrapping semantics (`WrapAdd.v`).
 - **γ-sweep-validated (tested, NOT mechanized):** the harder transfer
@@ -103,8 +102,8 @@ scry is **for** you if any of these match:
   Component Model compositions and have noticed
   [no such tool exists publicly](https://popl25.sigplan.org/details/waw-2025-papers/4/The-WebAssembly-Component-Model)
   yet.
-- you want invariants that the loom optimizer can consume directly to
-  strengthen its translation-validation preconditions.
+- you want invariants in a published JSON format that an optimizer can
+  read. (loom does not read them yet.)
 
 scry is **probably not** for you if you want:
 
@@ -247,7 +246,7 @@ integer/float transfers (ℤ-model / γ-sweep only today).
 | WasmCert-Coq *import* as concrete model (+ other transfers) | deferred (TE-004) | deferred | deferred | deferred | deferred |
 | proptest | random concrete program ⊆ abstract result | random region access patterns | random `call_indirect` programs | random call graphs | random taint flows |
 | differential vs prior art | (none specific) | CRAB ground-truth on translated C | Wassail call-graph diff | Stiévenart summaries diff | Wanilla diff |
-| sigil signed evidence | per analyzer run | per analyzer run | per analyzer run | per analyzer run | per analyzer run |
+| sigil signed evidence (planned, REQ-005) | per analyzer run | per analyzer run | per analyzer run | per analyzer run | per analyzer run |
 | rivet | every domain's soundness theorem linked to its `safety-solution` | same | same | same | same |
 | witness MC/DC | on the scry implementation itself (Rust→Wasm) | same | same | same | same |
 
@@ -283,7 +282,7 @@ each row is a market where the same chain (meld + scry + loom + witness
    │  │  sound call-graph · compositional summaries ·   │    │
    │  │  taint                                          │    │
    │  └──────────┬──────────────────────────────────────┘    │
-   │             ▼ invariants (JSON, signed)                 │
+   │             ▼ invariants (JSON; signing is planned)     │
    │  ┌─ loom optimizer ────────────────────────────────┐    │
    │  │  bounds-check elision · constant fold · DCE     │    │
    │  │  + Z3 translation validation per pass           │    │
@@ -295,7 +294,7 @@ each row is a market where the same chain (meld + scry + loom + witness
    │   • witness   ── MC/DC on the same module               │
    │   • synth     ── AOT to ARM/RISC-V (invariants help)    │
    │   • kiln      ── runtime executes the optimized Wasm    │
-   │   • sigil     ── signs the whole evidence bundle        │
+   │   • sigil     ── signs the evidence bundle (planned)    │
    │   • rivet     ── links scry attestations to requirements│
    └─────────────────────────────────────────────────────────┘
 ```
@@ -308,10 +307,10 @@ shared cross-layer flows:
   their originating component+function. scry uses this mapping to
   project Component-Model invariants onto fused-module locations
   (DD-002, closed 2026-05-26).
-- the `wasm-lattice` crate is consumed by witness for coverage-gap
-  prediction (an over-approximation of unreachable branches narrows
-  the witness MC/DC coverage frontier).
-- sigil signs the invariant JSON; rivet links the signed digest as
+- planned: witness uses scry's reachability to predict coverage gaps (an
+  over-approximation of unreachable branches narrows the witness MC/DC
+  coverage frontier).
+- planned: sigil signs the invariant JSON; rivet links the signed digest as
   `verified-by` evidence on the originating requirement.
 
 ## design decisions worth reading first
@@ -418,19 +417,18 @@ unknown-project/                           (will be renamed to `scry/`)
   scry's pre-meld pass runs upstream of meld for Component-Model
   properties.
 - **[loom](https://github.com/pulseengine/loom)** — verified WASM
-  optimizer. consumes scry invariants to strengthen transformation
+  optimizer. planned: scry invariants strengthen its transformation
   preconditions (bounds-check elision, constant fold, DCE).
 - **[witness](https://github.com/pulseengine/witness)** — MC/DC
-  branch coverage for WASM. consumes wasm-lattice's reachability for
+  branch coverage for WASM. planned: scry's reachability for
   coverage-gap prediction.
 - **[synth](https://github.com/pulseengine/synth)** — WASM-to-ARM
-  AOT transcoder. consumes wasm-lattice for codegen invariant
-  generation.
+  AOT transcoder. checks its stack budget against scry in its tests.
 - **[kiln](https://github.com/pulseengine/kiln)** — Wasm runtime for
   safety-critical systems. executes the scry-vetted, loom-optimized
   output.
 - **[sigil](https://github.com/pulseengine/sigil)** — supply-chain
-  signing. produces the in-toto envelopes around scry's evidence.
+  signing. planned: in-toto envelopes around scry's evidence.
 - **[spar](https://github.com/pulseengine/spar)** — AADL v2.3
   toolchain. scry results allocate back to AADL components for
   architecture-level traceability.

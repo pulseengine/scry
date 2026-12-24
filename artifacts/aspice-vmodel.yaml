@@ -275,7 +275,7 @@ artifacts:
 
   - id: SR-2
     type: sw-req
-    title: "Soundness stated and mechanically proven against Wasm semantics"
+    title: "Domain soundness is proven in Rocq on models; only i32.add against the official Wasm wrapping semantics"
     status: accepted
     description: "Domain soundness is mechanized in Rocq, admit-free."
     tags: [aspice]
