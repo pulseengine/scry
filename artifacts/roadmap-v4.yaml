@@ -1,0 +1,189 @@
+# v4.0.0 and the two releases after it.
+#
+# Order planned on 2026-12-23: first remove what scry can't back up,
+# then stack sizes, then if/else (FEAT-095).
+# Exactly one item per release carries the tag `release-goal`; its title is the
+# goal sentence. It becomes `verified` last, before the tag.
+# The numbers v4.1.0 and v4.2.0 give the order. If a release breaks the
+# component interface, it gets a new major number instead.
+artifacts:
+  - id: FEAT-111
+    type: feature
+    title: "scry 4.0.0 says nothing is safe that a real run shows failing, and reports no stack sizes"
+    status: proposed
+    release: v4.0.0
+    tags: [release-goal]
+    description: >
+      Goal of v4.0.0. Reached when FEAT-112 to FEAT-116 are done. "Shows
+      failing" means: in the runs of the independent review (FEAT-116); it is
+      a measurement, not a proof for every module.
+    links:
+      - type: traces-to
+        target: FEAT-112
+      - type: traces-to
+        target: FEAT-113
+      - type: traces-to
+        target: FEAT-114
+      - type: traces-to
+        target: FEAT-115
+      - type: traces-to
+        target: FEAT-116
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "FEAT-112 to FEAT-116 are verified, and the owner has said yes to the tag."
+
+  - id: FEAT-112
+    type: feature
+    title: "Divisions that trap are not proven safe, and every direct call is counted (#283, #284)"
+    status: proposed
+    release: v4.0.0
+    tags: [soundness]
+    description: >
+      Fixes the wrong division verdicts (#284) and the missed calls (#283), and
+      takes the stack sizes out of every output. The code is not
+      merged yet.
+    links:
+      - type: satisfies
+        target: REQ-001
+      - type: satisfies
+        target: REQ-014
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "The modules of #283 and #284 are tests that fail on v3.4.0's analyzer and pass here."
+        - "No output format (component interface, JSON, HTML page, messages) contains a stack size."
+
+  - id: FEAT-113
+    type: feature
+    title: "Statements an independent review can't confirm are removed, not repaired"
+    status: proposed
+    release: v4.0.0
+    tags: [soundness, claims]
+    description: >
+      Removal comes before repair in v4.0.0. It applies to messages,
+      fields and documentation. A removed statement comes back only with its
+      own feature and its own review.
+    links:
+      - type: satisfies
+        target: REQ-002
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "Every statement scry makes to users is on one list, each with one attempt to refute it by a real run. A refuted one is gone from all output formats and documents, or corrected and reviewed again."
+        - "A test goes red when a removed statement is put back."
+
+  - id: FEAT-114
+    type: feature
+    title: "The scry component returns its trap verdicts as data"
+    status: proposed
+    release: v4.0.0
+    tags: [interface]
+    description: >
+      The library returns a verdict per trap site; the component interface
+      carries messages only. Component users get the same list.
+    links:
+      - type: satisfies
+        target: REQ-014
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "For the review's example modules, the built component returns the same verdicts as the library. A planted difference turns the test red."
+
+  - id: FEAT-115
+    type: feature
+    title: "Crates are published only after the release job has succeeded"
+    status: proposed
+    release: v4.0.0
+    tags: [release-integrity]
+    description: >
+      Publishing to crates.io starts today without waiting for release.yml.
+    links:
+      - type: satisfies
+        target: REQ-010
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "Red first: in a dry run whose release job fails, the publishing job does not start."
+
+  - id: FEAT-116
+    type: feature
+    title: "A fresh independent review of the exact 4.0.0 commit finds no false statement"
+    status: proposed
+    release: v4.0.0
+    tags: [independence, soundness]
+    description: >
+      Reviewers with a fresh context get the commit and the claims, not the
+      author's reasoning. Any code change after the review needs a new review.
+    links:
+      - type: satisfies
+        target: REQ-002
+      - type: depends-on
+        target: FEAT-112
+      - type: depends-on
+        target: FEAT-113
+      - type: depends-on
+        target: FEAT-114
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "Random modules, modules from a real compiler (relay's and gale's) and 64-bit divisions by zero are run, and both the verdicts and the messages are compared with the runs. The record names commit, reviewer model, date, number of runs and outcome."
+        - "Controls: planted analyzer errors are found, and a false claim hidden among the claims is rejected."
+        - "One false statement fails the review, and v4.0.0 is not tagged."
+
+  - id: FEAT-117
+    type: feature
+    title: "relay and jess get stack sizes from scry again, and following the sizing instructions literally is enough"
+    status: proposed
+    release: v4.1.0
+    tags: [release-goal, stack-analysis]
+    description: >
+      Goal of the release after v4.0.0. Reached when FEAT-118 is done.
+    links:
+      - type: traces-to
+        target: FEAT-118
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "FEAT-118 is verified, and the owner has said yes to the tag."
+
+  - id: FEAT-118
+    type: feature
+    title: "Redesigned stack sizes, released only after an independent review that passes"
+    status: proposed
+    release: v4.1.0
+    tags: [stack-analysis, soundness]
+    description: >
+      Replaces the stack sizes removed in v4.0.0 (FEAT-021). A draft exists,
+      is not merged yet and needs more work.
+    links:
+      - type: satisfies
+        target: REQ-001
+      - type: depends-on
+        target: FEAT-111
+      - type: traces-to
+        target: FEAT-021
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "A stack sized by following the instructions literally is large enough in every run of the review."
+        - "Planted cases, one each: a start function, a function the host calls through a table, and a new instance after a trap."
+        - "The failing tests of the earlier reviews are in the repository and pass."
+        - "For a module it doesn't cover, scry gives no size and says why."
+        - "A fresh independent review of the exact commit finds no false statement. If it finds one, stack sizes stay out."
+
+  - id: FEAT-119
+    type: feature
+    title: "scry follows both sides of an if/else instead of giving up on the function"
+    status: proposed
+    release: v4.2.0
+    tags: [release-goal, precision]
+    description: >
+      Goal of the release after the stack sizes. Reached when FEAT-095 is done.
+    links:
+      - type: traces-to
+        target: FEAT-095
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "FEAT-095 is verified, its change in the proven rate is reported, and the owner has said yes to the tag."

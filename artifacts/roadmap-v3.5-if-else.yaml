@@ -1,10 +1,10 @@
-# v3.5.0 addendum — own file per scry#143 fix (1).
+# Now v4.2.0 (was v3.5.0) — own file per scry#143 fix (1).
 artifacts:
   - id: FEAT-095
     type: feature
-    title: "v3.5 — Interpret `if`/`else` regions instead of havocking them"
+    title: "Interpret `if`/`else` regions instead of havocking them"
     status: proposed
-    release: v3.5.0
+    release: v4.2.0
     description: >
       THE DOMINANT PRECISION LIMIT, and it was untracked until now — no artifact
       and no issue named it, despite being upstream of most of what scry cannot
