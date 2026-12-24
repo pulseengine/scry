@@ -53,6 +53,11 @@ KNOWN = {
     # is gone. Verified in that order: with the entries removed and the
     # releases UNCHANGED the gate failed on all three; after the moves it
     # passes with none.
+    #
+    # Since 2026-12-24 one entry: the items of v3.5.0 and v3.6.0 are placed
+    # again after v4.0.0. When FEAT-069 moves, the gate asks for this to go.
+    ("FEAT-069", "FEAT-095"): "FEAT-095 moved to v4.2.0; where FEAT-069 goes "
+    "is decided after v4.0.0. v3.5.0 can't be released any more.",
 }
 
 

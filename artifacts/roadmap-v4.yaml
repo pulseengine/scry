@@ -1,7 +1,7 @@
 # v4.0.0 and the two releases after it.
 #
-# Order from the owner's decision of 2026-12-23: first remove
-# what scry can't back up, then stack sizes, then if/else (FEAT-095).
+# Order planned on 2026-12-23: first remove what scry can't back up,
+# then stack sizes, then if/else (FEAT-095).
 # Exactly one item per release carries the tag `release-goal`; its title is the
 # goal sentence. It becomes `verified` last, before the tag.
 # The numbers v4.1.0 and v4.2.0 give the order. If a release breaks the
@@ -61,7 +61,7 @@ artifacts:
     release: v4.0.0
     tags: [soundness, claims]
     description: >
-      The owner chose removal over repair (2026-12-23). It applies to messages,
+      Removal comes before repair in v4.0.0. It applies to messages,
       fields and documentation. A removed statement comes back only with its
       own feature and its own review.
     links:

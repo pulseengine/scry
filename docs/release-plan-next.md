@@ -103,7 +103,7 @@ was met, and chose an option whose card said "FEAT-108 slips past v3.5.0". No
 target release was named; v3.6.0 is scry's reading and can move without a new
 decision. FEAT-081 stays in v3.5.0.
 
-Update 2026-12-23: the owner put three releases first (`artifacts/roadmap-v4.yaml`):
+Update 2026-12-23: three releases come first (`artifacts/roadmap-v4.yaml`):
 
 1. v4.0.0 removes statements scry can't back up and reports no stack sizes. It
    needs a fresh independent review of the exact commit.
