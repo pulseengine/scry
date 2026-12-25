@@ -70,6 +70,7 @@ jobs:
   fmt:
     name: Format
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -82,6 +83,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -244,6 +246,7 @@ jobs:
   rivet-validate:
     name: Rivet artifact validation
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install rivet (release binary)
@@ -322,6 +325,7 @@ jobs:
   commit-traceability:
     name: Commit traceability (rivet)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -348,6 +352,7 @@ jobs:
   required-checks-drift:
     name: Required checks track CI jobs (scry#130)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -382,6 +387,7 @@ jobs:
   claim-check:
     name: Doc claims (claim-check)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -395,6 +401,7 @@ jobs:
   spar-parse:
     name: AADL model (spar parse)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install spar (release binary)
@@ -405,6 +412,7 @@ jobs:
   wit-validate:
     name: WIT round-trip (wasm-tools)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install wasm-tools (prebuilt)
@@ -698,6 +706,7 @@ jobs:
   deny:
     name: cargo-deny (licenses, advisories, bans)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -882,39 +891,4 @@ jobs:
           name: scry-self-analysis
           path: ${{ github.workspace }}/scry-self-analysis.html
           if-no-files-found: error
-          retention-days: 14
-      # FEAT-073 self-adjudication harness — OBSERVATION MODE.
-      #
-      # FEAT-025 (above) dogfoods scry on its own module at ONE commit. This
-      # extends the same instrument across TIME: build scry_mcdc.wasm at the
-      # last few commits and compare consecutive pairs BY STABLE OBLIGATION
-      # IDENTITY (FEAT-064/072).
-      #
-      # It DOES NOT GATE, and that is deliberate, not an oversight (DD-022).
-      # The adjudicator this would drive was refuted in review (scry#122): an
-      # adjudicator that can wrongly report a fix is worse than none, because
-      # the cheapest way for an agent to satisfy it is to delete the code. So
-      # the harness reports and never judges — `continue-on-error` is belt to
-      # the script's braces, which exits 0 unconditionally by construction.
-      #
-      # This already paid for itself: its first run surfaced scry#123 (43-45%
-      # of function identities churn per build via the Rust symbol
-      # disambiguator), a defect no fixture suite could have found because it
-      # lives in the toolchain's output rather than in scry's logic.
-      #
-      # It graduates to a gate only when REQ-021 closes.
-      - name: Self-adjudication harness (FEAT-073, observation only — never gates)
-        continue-on-error: true
-        run: |
-          git fetch --deepen=5 origin "$GITHUB_SHA" 2>/dev/null || true
-          bash scripts/self-history.sh 3 "${{ github.workspace }}/self-history"
-      - name: Upload self-history observation
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: scry-self-history
-          # if-no-files-found: warn — an observation that produced nothing is a
-          # fact to report, not a build failure. `error` here would turn the
-          # non-gating harness into a gate through the back door.
-          if-no-files-found: warn
-          path: ${{ github.workspace }}/self-history
           retention-days: 14

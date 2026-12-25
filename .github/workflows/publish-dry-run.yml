@@ -1,0 +1,24 @@
+# Tries the publishing workflow on a pull request that changes it: same call as
+# in release.yml, without the token and without uploading anything.
+name: Publish to crates.io (dry run)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-to-crates-io.yml'
+      - '.github/workflows/publish-dry-run.yml'
+      - '.github/workflows/release.yml'
+      - 'scripts/publish.rs'
+      - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Dry run
+    uses: ./.github/workflows/publish-to-crates-io.yml
+    with:
+      dry-run: true

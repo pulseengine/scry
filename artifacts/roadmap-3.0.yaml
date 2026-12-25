@@ -211,6 +211,11 @@ artifacts:
     title: "An AI agent can CITE a scry obligation: stable identity that survives the edit"
     status: proposed
     description: >
+      NOT MET, measured 2026-12-25 on 1b96978: after an insertion of an operator
+      of the same kind in the same function, the same id names another
+      operation. v4.0.0 documents the ids as valid within one analysis only.
+      The text below is unchanged.
+
       REQ-018 shipped ranked, honesty-classed advisories each carrying a
       VERIFICATION ORACLE — but as PROSE ("re-run scry: this trap_check becomes
       ProvenSafe"). A human can follow that; an agent loop cannot be gated on it.
@@ -367,6 +372,10 @@ artifacts:
       open->safe transition by CONTENT rather than by structure (DD-022: the
       keys are a good ADDRESS and a bad PROOF). Neither exists. Do not promote
       REQ-021 on FEAT-089's acceptance either.
+
+      Changed in v4.0.0: the comparison (FEAT-065) is removed, because it said
+      PASS for a build that traps. scry gives no verdict on an edit now, and
+      this requirement stays open.
     tags: [ai-agent, oracle, fix-verify-loop, gate, adversarial, v3.4]
     fields:
       priority: must
@@ -463,6 +472,8 @@ artifacts:
       longest-weighted-path by its RESOLVED target set (already computed by
       FEAT-006) instead of the whole table — tightening the bound materially
       while staying sound (the resolved set is an over-approximation).
+
+      WITHDRAWN 2026-12-19 with the stack bound it belongs to, see FEAT-021.
     tags: [stack-bound, precision, wcsu]
     fields:
       phase: phase-2
@@ -514,6 +525,7 @@ artifacts:
       phase: phase-2
       acceptance-criteria:
         - "Given a div/rem whose divisor interval excludes 0 (and excludes the INT_MIN/-1 case for div_s), When scry analyzes it, Then it is reported PROVEN-SAFE; given a divisor interval containing 0, it is POTENTIAL-TRAP — never silently dropped."
+        - "Given a division whose divisor is zero on a path through an imported call, an uninterpreted region, a branch out of one, or an early exit of a callee, When scry analyzes it, Then the verdict is POTENTIAL-TRAP (#284; covered by divisions_that_trap_are_never_proven_safe, with divisions_next_to_the_fixed_shapes_stay_proven as the precision control)."
     links:
       - type: traces-to
         target: REQ-014
@@ -536,6 +548,8 @@ artifacts:
       phase: phase-2
       acceptance-criteria:
         - "Given a load/store whose address+size is provably < memory size (region/pentagon bounds), When scry analyzes it, Then it is PROVEN-SAFE; given an address that may exceed the memory, it is POTENTIAL-TRAP — soundly (never PROVEN-SAFE when a concrete run could trap)."
+        - "Given generated modules run under wasmtime, several exports in sequence on one instance, When a run traps or makes an indirect call, Then no PROVEN-SAFE verdict, sound call edge or reachability claim is contradicted, and planted false claims are caught (crates/scry-host-tests/tests/differential.rs)."
+        - "Given a module with a construct outside the listed operators and memory shapes, When scry analyzes it, Then nothing in it is PROVEN-SAFE, and a gap names the construct (unlisted_constructs_withdraw_every_safety_claim)."
     links:
       - type: traces-to
         target: REQ-014
@@ -677,12 +691,20 @@ artifacts:
       simplifications. Pure synthesis over already-computed results — adds no
       new unsoundness surface; the advice is only as strong as the finding it
       derives from, and never upgrades a POTENTIAL-TRAP to "bug".
+
+      Changed in v4.0.0: the class DefiniteFault is removed. scry cannot show
+      that a handle used after a drop is a fault: the code may never run, and
+      the host may have given the number to a new handle. These findings are
+      UnprovenObligation. FEAT-121 replaces that part of the criterion below
+      since 2026-12-24; the text is kept as it was accepted.
     tags: [remediation, guidance, actionable, synthesis, v3.x]
     fields:
       phase: phase-3
       acceptance-criteria:
         - "Given a module with a use-after-drop, a POTENTIAL-TRAP div, and a ⊤-degrading op, When scry analyzes it, Then AnalysisResult.advisories contains one DefiniteFault (fix), one UnprovenObligation (guard/prove), and one PrecisionGap (restructure/accept) advisory — each with a location, a suggested action, and a verification oracle; and NO advisory labels a POTENTIAL-TRAP a definite bug."
     links:
+      - type: traces-to
+        target: FEAT-121
       - type: traces-to
         target: REQ-018
       - type: traces-to
@@ -1265,6 +1287,10 @@ artifacts:
       reported as `discharged`. Deleting the code that contained an unproven
       obligation is not proving anything, and an agent optimising against a
       conflated verdict would learn to delete rather than to fix.
+
+      Changed in v4.0.0: removed. `verify_against` paired functions by name and
+      said PASS although a function now traps, when another function with the
+      same name stopped trapping in the same edit. Nothing replaces it yet.
     tags: [ai-agent, oracle, fix-verify-loop, gate, v3.3]
     fields:
       phase: phase-3
@@ -1554,6 +1580,9 @@ artifacts:
       discharge count from a matcher with six known wrong-verdict paths does not.
       When REQ-021 lands, the discharge count is UNSUPPRESSED — it is not
       re-implemented, only un-hidden, so the constraint costs nothing later.
+
+      Changed in v4.0.0: the delta view is removed, for the reason given in
+      FEAT-065. The links to one obligation by its stable id stay.
     tags: [ai-agent, visualization, identity, honesty, v3.3]
     fields:
       phase: phase-3
@@ -1601,6 +1630,9 @@ artifacts:
       closed and the distribution is understood. A gate on an unvalidated
       adjudicator is precisely the failure mode the adjudicator exists to
       prevent, one layer up.
+
+      Changed in v4.0.0: removed together with the comparison it ran
+      (FEAT-065, FEAT-072).
     tags: [ai-agent, dogfood, ci, evidence, honesty, v3.3]
     fields:
       phase: phase-3

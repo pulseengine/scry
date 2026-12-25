@@ -11,12 +11,11 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use scry_analyze_core::{AnalysisConfig, analyze, verify_against};
+use scry_analyze_core::{AnalysisConfig, analyze};
 
 const USAGE: &str = "\
 usage: scry-viz <input.wasm|input.wat> [-o output.html] [--title NAME]
        scry-viz check <input.wasm|input.wat>
-       scry-viz delta <a.wasm> <b.wasm> [-o output.html]
        scry-viz index [...]
 
   -V, --version   print version and exit
@@ -32,7 +31,7 @@ fn main() -> ExitCode {
     // tool that cannot state its own version cannot appear in evidence
     // (DD-023 makes this binary a shipped, signed artifact).
     //
-    // Checked across all positions so `scry-viz delta --help` behaves like
+    // Checked across all positions so `scry-viz index --help` behaves like
     // `scry-viz --help`, rather than only fixing the bare form the test drives.
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("scry-viz {}", env!("CARGO_PKG_VERSION"));
@@ -51,7 +50,7 @@ fn main() -> ExitCode {
     // bare form `scry-viz <input> ...` renders one analysis.
     let result = match args.first().map(String::as_str) {
         Some("index") => run_index(&args[1..]),
-        Some("delta") => run_delta(&args[1..]),
+        Some("delta") => delta_is_gone(),
         _ => run(&args),
     };
     match result {
@@ -201,121 +200,14 @@ fn run(args: &[String]) -> Result<PathBuf, CliError> {
     Ok(out)
 }
 
-/// `scry-viz delta <before.wasm> <after.wasm> [-o out.html] [--title NAME]` —
-/// FEAT-072: compare two modules BY STABLE OBLIGATION IDENTITY and write a
-/// delta page plus a `<stem>.delta.json` summary.
-///
-/// Takes two MODULES rather than two guidance feeds on purpose: both are
-/// analyzed in-process, so the comparison cannot drift from the producer's
-/// key derivation and no JSON parser has to be trusted in the middle.
-///
-/// The delta feed reports what changed and does NOT adjudicate (`scry#122`).
-/// FEAT-065 (REQ-021): alongside it, `<stem>.verify.json` carries the
-/// ADJUDICATED verdict distribution from `verify_against` — conservative by
-/// construction (`discharged` only under the full identity conjunction;
-/// everything short of certainty degrades to `uncertain`).
-fn run_delta(args: &[String]) -> Result<PathBuf, CliError> {
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut output: Option<PathBuf> = None;
-    let mut title: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-h" | "--help" => {
-                return Err(err(
-                    2,
-                    "usage: scry-viz delta <before.wasm|wat> <after.wasm|wat> \
-                     [-o out.html] [--title NAME]",
-                ));
-            }
-            "-o" | "--output" => {
-                output = Some(PathBuf::from(
-                    it.next().ok_or_else(|| err(2, "-o needs a path"))?,
-                ));
-            }
-            "--title" => {
-                title = Some(
-                    it.next()
-                        .ok_or_else(|| err(2, "--title needs a value"))?
-                        .clone(),
-                );
-            }
-            other if other.starts_with('-') => {
-                return Err(err(2, format!("unknown flag: {other}")));
-            }
-            other => inputs.push(PathBuf::from(other)),
-        }
-    }
-    if inputs.len() != 2 {
-        return Err(err(
-            2,
-            format!("delta needs exactly two modules, got {}", inputs.len()),
-        ));
-    }
-
-    let mut analyzed = Vec::with_capacity(2);
-    for p in &inputs {
-        let bytes = read_module(p)?;
-        analyzed.push(
-            analyze(
-                bytes,
-                AnalysisConfig {
-                    emit_diagnostics: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| err(3, format!("analysis failed for {}: {e:?}", p.display())))?,
-        );
-    }
-    let delta = scry_viz::compute_delta(&analyzed[0], &analyzed[1]);
-
-    let title = title.unwrap_or_else(|| {
-        format!(
-            "{} → {}",
-            inputs[0].file_name().unwrap_or_default().to_string_lossy(),
-            inputs[1].file_name().unwrap_or_default().to_string_lossy(),
-        )
-    });
-    let out = output.unwrap_or_else(|| PathBuf::from("delta.html"));
-    std::fs::write(&out, scry_viz::render_delta_html(&delta, &title))
-        .map_err(|e| err(4, format!("writing {}: {e}", out.display())))?;
-
-    let json_out = out.with_extension("delta.json");
-    std::fs::write(&json_out, scry_viz::render_delta_json(&delta))
-        .map_err(|e| err(4, format!("writing {}: {e}", json_out.display())))?;
-    eprintln!("scry-viz: wrote {}", json_out.display());
-
-    // FEAT-065 (REQ-021): the adjudicated verdict distribution, as its own
-    // feed — the delta feed above stays observational.
-    let verify = verify_against(&analyzed[0], &analyzed[1]);
-    let verify_out = out.with_extension("verify.json");
-    std::fs::write(&verify_out, scry_viz::render_verify_json(&verify))
-        .map_err(|e| err(4, format!("writing {}: {e}", verify_out.display())))?;
-    eprintln!(
-        "scry-viz: wrote {} (FEAT-065 adjudication: {} verdict(s), gate {})",
-        verify_out.display(),
-        verify.verdicts.len(),
-        if verify.gate_pass() { "PASS" } else { "FAIL" },
-    );
-
-    // A one-line human summary on stderr, phrased so it cannot be mistaken for
-    // a verdict: counts of what MOVED, plus how much of it is attributable.
-    eprintln!(
-        "scry-viz delta: {} site(s) before, {} after · {} changed \
-         ({} ordinal-stable) · {} gone, {} new · \
-         {} of {} shared sites ordinal-stable · no verdict claimed; \
-         ordinal-stable excludes sibling-ordinal donation only, NOT a region-path \
-         shift (scry#122, scry#123)",
-        delta.sites_before(),
-        delta.sites_after(),
-        delta.changed(),
-        delta.ordinal_stable_changes(),
-        delta.only_before(),
-        delta.only_after(),
-        delta.ordinal_stable(),
-        delta.ordinal_stable() + delta.not_excluded(),
-    );
-    Ok(out)
+/// `scry-viz delta` compared two builds up to v3.4.0. It paired functions by name
+/// and could pair the wrong ones (scry#122).
+fn delta_is_gone() -> Result<PathBuf, CliError> {
+    Err(err(
+        2,
+        "`delta` was removed in 4.0.0, because it could compare the wrong functions \
+         and report PASS for a build that traps. Nothing replaces it yet.",
+    ))
 }
 
 /// `scry-viz index --site-dir DIR [--title NAME]` — write a landing
@@ -366,14 +258,6 @@ fn run_index(args: &[String]) -> Result<PathBuf, CliError> {
             "mcdc/index.html",
             "MC/DC truth-table dashboard",
             "witness-viz coverage of scry's real analyzer decision corpus.",
-        ),
-        (
-            "delta.html",
-            "delta.html",
-            "Release delta (by stable obligation identity)",
-            "What changed between this release's module and the previous one, \
-             keyed on stable obligation identity rather than on (func_index, pc). \
-             Reports what moved; asserts no verdict — see scry#122.",
         ),
     ];
     let entries: Vec<scry_viz::IndexEntry> = known

@@ -127,6 +127,13 @@ artifacts:
         (interprocedural seeding). Fixture evidence that the constant shape
         unlocks the 3-variable equality when it IS the guard:
         feat098_unsigned_bounds_checks_unlock_three_local_equality.
+
+        2026-12-25: `AnalysisResult.wrap_gate_sites` and its tally in
+        poly_surface.rs are removed in v4.0.0. In a loop that scry gives up on,
+        the field kept the answer of an early pass and could say `Proven` for
+        an addition that wraps. The figures above were measured with it and can
+        no longer be re-derived from one run; whether they are affected was not
+        checked. The linear facts and the verdicts never read the field.
     links:
       - type: traces-to
         target: REQ-001

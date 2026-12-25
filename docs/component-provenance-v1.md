@@ -8,6 +8,10 @@ tags: [contract, meld, component-model, provenance, v0.7]
 
 # scry component-provenance custom section (`SCPV` v1)
 
+> **Out of date.** This page describes format version 1. scry reads only version
+> 3 and reports any other as an error. The layout of version 3 is in
+> `crates/scry-provenance/src/lib.rs`. Don't write a producer from this page.
+
 This document specifies the typed boundary between **meld** (the verification-fusion
 tool) and **scry** for Wasm Component Model analysis: the `component-provenance`
 custom section. It realizes [[FEAT-002]] (provenance slice) and is the concrete
@@ -112,10 +116,7 @@ The format is mechanically falsified on the native cargo path:
   the payload through a **real Wasm custom section** parsed back out with the exact
   `wasmparser` API the analyzer's pre-pass uses.
 
-As with [[FEAT-008]], a live `analyze()` round-trip in the composed component is
-not yet exercised in CI because `rules_wasm_component`'s `wac_compose` emits
-root-level component imports that wasmtime 45 rejects (see the module doc in
-`crates/scry-host-tests/tests/soundness.rs`). The v0.7.0 deliverable is the typed
+The v0.7.0 deliverable is the typed
 boundary, its strict decoder, and the projection primitive — all falsified
 natively. The **meld-side emitter** is tracked as a separate cross-repo concern,
 mirroring the [[FEAT-008]] / meld#192 pattern; the handle-state lattice and

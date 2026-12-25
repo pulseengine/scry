@@ -8,7 +8,7 @@
 //! WIT cross-component import (`pulseengine:wasm-lattice/domain`). That
 //! import is exactly what made the composed `//:scry` a hollow ~4.6 KB
 //! shell: wac's `--import-dependencies` leaves the lattice as a
-//! *root-level component import*, which wasmtime 45 rejects
+//! *root-level component import*, which wasmtime 45 rejected
 //! ("root-level component imports are not supported"), so `analyze()`
 //! could never run and analyzer source never reached the shipped binary
 //! (the v1.0.1 open finding).
@@ -29,9 +29,8 @@
 //! it is just no longer the analyzer's execution path.
 //!
 //! The transfer functions are byte-for-byte the ones shipped in
-//! `wasm-lattice` through v1.0 (interval soundness mechanized in
-//! `proofs/rocq/Soundness.v`; region soundness in `proofs/rocq/
-//! Region.v`), so this is a pure relocation, not a behaviour change.
+//! `wasm-lattice` through v1.0 (the Rocq proofs in `proofs/rocq/Soundness.v`
+//! and `proofs/rocq/Region.v` are about hand-written models, not this code), so this is a pure relocation, not a behaviour change.
 
 #![cfg_attr(not(test), no_std)]
 

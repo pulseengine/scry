@@ -1,6 +1,6 @@
 //! scry-mcp — MCP server library (FEAT-066, REQ-017/REQ-020, TE-011).
 //!
-//! Exposes the scry sound abstract interpreter to AI agents over the Model
+//! Exposes the scry static analyzer to AI agents over the Model
 //! Context Protocol: JSON-RPC 2.0, newline-delimited, on stdio. Agents cannot
 //! run `cargo`; before this crate, consuming scry meant shelling out to a CLI
 //! or scraping a multi-MB JSON dump. The tool surface is deliberately
@@ -28,20 +28,13 @@ const DEFAULT_QUERY_LIMIT: usize = 100;
 ///
 /// `verify` is deliberately ABSENT, and its absence is enforced HERE — by the
 /// tool list a client actually enumerates — not by documentation (FEAT-066
-/// AC#2; same family as DD-022: a deferral a consumer can rely on must be
-/// structural). Do NOT "helpfully" add it: FEAT-065's `verify_against` exists
-/// and is `accepted`, but REQ-021 MEASURED that on real inputs `discharged`
-/// is 0 and every verdict degrades to `uncertain` (the identity tier on
-/// stripped release builds is the body-shape hash, which an edit changes by
-/// construction — see `Advisory::ident_survives_own_edit`). Exposing that
-/// over MCP would put an always-`uncertain` verdict directly into an agent's
-/// tool loop, the single worst place for it to land. `verify` follows
-/// FEAT-065 into v3.4.0 with REQ-021.
+/// AC#2). Do not add it: scry 4.0.0 has no verdict on an edit, because the one it
+/// had could pass a change that traps (scry#122).
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "analyze",
-            "description": "Run the scry sound abstract interpreter over a \
+            "description": "Run the scry static analyzer over a \
                 Wasm module (.wasm binary or .wat text, by path) and return a \
                 compact structured summary: advisory counts by actionability \
                 class and code, runtime-trap verdicts (proven-safe vs \
@@ -65,7 +58,7 @@ fn tool_definitions() -> Value {
             "description": "Filter the advisories of a Wasm module's scry \
                 analysis (FEAT-067): every given filter is ANDed, an omitted \
                 filter is unconstrained. Returns the matching advisory sites \
-                with their stable obligation identities (REQ-020), capped by \
+                with their ids (valid for this module only), capped by \
                 `limit` with an exact `total_matches` count.",
             "inputSchema": {
                 "type": "object",
@@ -77,14 +70,14 @@ fn tool_definitions() -> Value {
                     },
                     "class": {
                         "type": "string",
-                        "enum": ["definite-fault", "unproven-obligation",
+                        "enum": ["unproven-obligation",
                                  "precision-gap", "leverageable-fact"],
                         "description": "Advisory actionability class."
                     },
                     "code": {
                         "type": "string",
                         "description": "Advisory category code, e.g. \
-                            `div-by-zero`, `use-after-drop`, `proven-safe`."
+                            `div-by-zero`, `possible-double-drop`, `proven-safe`."
                     },
                     "func_index": {
                         "type": "integer",
@@ -92,9 +85,9 @@ fn tool_definitions() -> Value {
                     },
                     "op": {
                         "type": "string",
-                        "description": "Operator name in wasm text format \
-                            (e.g. `i32.div_u`), joined from the gap / \
-                            trap-check record at the same site."
+                        "description": "Operator name as the gap / trap-check \
+                            record at the same site spells it, e.g. \
+                            `i32.div_u` or, for a gap, `ReturnCall`."
                     },
                     "gap_kind": {
                         "type": "string",
@@ -231,7 +224,6 @@ fn load_and_analyze(
 
 fn class_str(c: AdvisoryClass) -> &'static str {
     match c {
-        AdvisoryClass::DefiniteFault => "definite-fault",
         AdvisoryClass::UnprovenObligation => "unproven-obligation",
         AdvisoryClass::PrecisionGap => "precision-gap",
         AdvisoryClass::LeverageableFact => "leverageable-fact",
@@ -240,7 +232,6 @@ fn class_str(c: AdvisoryClass) -> &'static str {
 
 fn parse_class(s: &str) -> Option<AdvisoryClass> {
     match s {
-        "definite-fault" => Some(AdvisoryClass::DefiniteFault),
         "unproven-obligation" => Some(AdvisoryClass::UnprovenObligation),
         "precision-gap" => Some(AdvisoryClass::PrecisionGap),
         "leverageable-fact" => Some(AdvisoryClass::LeverageableFact),
@@ -280,7 +271,6 @@ fn run_analyze(id: Value, args: &Value) -> Value {
 
     let mut by_class = Map::new();
     for c in [
-        AdvisoryClass::DefiniteFault,
         AdvisoryClass::UnprovenObligation,
         AdvisoryClass::PrecisionGap,
         AdvisoryClass::LeverageableFact,
@@ -342,8 +332,7 @@ fn run_query(id: Value, args: &Value) -> Value {
                 id,
                 -32602,
                 &format!(
-                    "invalid class {v}: expected one of definite-fault, \
-                     unproven-obligation, precision-gap, leverageable-fact"
+                    "invalid class {v}: expected one of unproven-obligation, precision-gap, leverageable-fact"
                 ),
             );
         };
@@ -363,17 +352,29 @@ fn run_query(id: Value, args: &Value) -> Value {
         };
         q.gap_kind = Some(k);
     }
-    q.code = args.get("code").and_then(Value::as_str).map(String::from);
-    q.op = args.get("op").and_then(Value::as_str).map(String::from);
-    q.func_index = args
-        .get("func_index")
-        .and_then(Value::as_u64)
-        .map(|f| f as u32);
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|l| l as usize)
-        .unwrap_or(DEFAULT_QUERY_LIMIT);
+    // A filter that is not understood must not widen the answer.
+    let wrong = |name: &str| error_response(id.clone(), -32602, &format!("invalid {name}"));
+    for (name, slot) in [("code", &mut q.code), ("op", &mut q.op)] {
+        if let Some(v) = args.get(name) {
+            let Some(text) = v.as_str() else {
+                return wrong(name);
+            };
+            *slot = Some(text.to_string());
+        }
+    }
+    if let Some(v) = args.get("func_index") {
+        let Some(f) = v.as_u64().and_then(|f| u32::try_from(f).ok()) else {
+            return wrong("func_index");
+        };
+        q.func_index = Some(f);
+    }
+    let mut limit = DEFAULT_QUERY_LIMIT;
+    if let Some(v) = args.get("limit") {
+        let Some(l) = v.as_u64() else {
+            return wrong("limit");
+        };
+        limit = l as usize;
+    }
 
     let r = match load_and_analyze(args) {
         Err(bad_args) => return error_response(id, -32602, &bad_args),
@@ -394,10 +395,8 @@ fn run_query(id: Value, args: &Value) -> Value {
                 "detail": a.detail,
                 "suggested_action": a.suggested_action,
                 "verification": a.verification,
-                // REQ-020 stable identity + its honesty flags (FEAT-077/087):
-                // a consumer may treat a missing key in a later build as
-                // "site gone" ONLY when !id_build_local &&
-                // ident_survives_own_edit; otherwise `uncertain` (REQ-021).
+                // REQ-020 identity + its flags (FEAT-077/087). A key missing in
+                // a later build does not prove that the site is gone or fixed.
                 "obligation_id": a.obligation_id,
                 "site_key": a.site_key,
                 "group_key": a.group_key,
@@ -542,7 +541,7 @@ mod tests {
         // tool list, not by documentation.
         assert!(
             !names.contains(&"verify"),
-            "verify must be ABSENT from the v3.3.0 tool list (REQ-021)"
+            "verify must be ABSENT from the tool list"
         );
         // Every listed tool is callable-by-schema: name + description +
         // an object inputSchema (what an MCP client renders to the model).
@@ -615,7 +614,6 @@ mod tests {
         );
         assert_eq!(s["advisories"]["by_class"]["leverageable-fact"], n_fact);
         assert_eq!(s["advisories"]["by_class"]["precision-gap"], n_gap_class);
-        assert_eq!(s["advisories"]["by_class"]["definite-fault"], 0);
         assert_eq!(s["trap_checks"]["total"], truth.trap_checks.len());
         assert_eq!(s["trap_checks"]["potential-trap"], n_potential);
         assert_eq!(s["trap_checks"]["proven-safe"], n_safe);
@@ -680,7 +678,7 @@ mod tests {
             assert_eq!(m["code"], "div-by-zero");
             assert_eq!(m["class"], "unproven-obligation");
             assert!(m["func_index"].is_u64() && m["pc"].is_u64());
-            // REQ-020: each match carries its stable obligation identity.
+            // REQ-020: each match carries its obligation id.
             assert!(m["obligation_id"].as_str().is_some());
         }
 
@@ -751,5 +749,26 @@ mod tests {
         // notifications/initialized and a reply would corrupt the stream.
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
         assert_eq!(handle_line(&note), None);
+    }
+
+    /// A filter that cannot be read is an error, not "no filter".
+    #[test]
+    fn query_refuses_filters_it_cannot_read() {
+        let path = fixture_path("bad_filters");
+        for (name, value) in [
+            ("func_index", json!(-1)),
+            ("func_index", json!("0")),
+            ("func_index", json!(4_294_967_296_u64)),
+            ("code", json!(5)),
+            ("op", json!(5)),
+            ("limit", json!("3")),
+        ] {
+            let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "query", "arguments": {"module_path": path, name: value}}});
+            let resp: Value =
+                serde_json::from_str(&handle_line(&line.to_string()).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "{name} = {value}: {resp}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

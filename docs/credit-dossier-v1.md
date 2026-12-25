@@ -9,6 +9,12 @@ references: [FEAT-011, FEAT-010, G-001, G-002, REQ-001, REQ-002, REQ-008, AC-001
 
 # scry six-domain credit dossier (v1.0)
 
+> **Out of date, kept as history.** Don't use this page as evidence. It dates from
+> v1.0 and says more than scry can show: the proofs are about hand-written
+> models, not about the Rust code, no authority has assessed scry, and released
+> versions gave wrong PROVEN-SAFE verdicts (see `CHANGELOG.md`). The current page
+> is `docs/qualification-dossier-v1.md`.
+
 This dossier is the v1.0 capstone deliverable of [[FEAT-011]] (AC#3). It
 assembles, in one place, the evidence-to-requirement mapping that lets a
 safety assessor credit scry's abstract-interpretation analysis under each

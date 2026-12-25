@@ -14,7 +14,7 @@ artifacts:
     release: v4.0.0
     tags: [release-goal]
     description: >
-      Goal of v4.0.0. Reached when FEAT-112 to FEAT-116 are done. "Shows
+      Goal of v4.0.0. Reached when FEAT-112 to FEAT-116 and FEAT-121 are done. "Shows
       failing" means: in the runs of the independent review (FEAT-116); it is
       a measurement, not a proof for every module.
     links:
@@ -28,6 +28,8 @@ artifacts:
         target: FEAT-115
       - type: traces-to
         target: FEAT-116
+      - type: traces-to
+        target: FEAT-121
     fields:
       phase: phase-3
       acceptance-criteria:
@@ -41,8 +43,7 @@ artifacts:
     tags: [soundness]
     description: >
       Fixes the wrong division verdicts (#284) and the missed calls (#283), and
-      takes the stack sizes out of every output. The code is not
-      merged yet.
+      takes the stack sizes out of every output.
     links:
       - type: satisfies
         target: REQ-001
@@ -97,7 +98,8 @@ artifacts:
     release: v4.0.0
     tags: [release-integrity]
     description: >
-      Publishing to crates.io starts today without waiting for release.yml.
+      Until v3.4.0, publishing to crates.io started without waiting for
+      release.yml.
     links:
       - type: satisfies
         target: REQ-010
@@ -130,6 +132,42 @@ artifacts:
         - "Random modules, modules from a real compiler (relay's and gale's) and 64-bit divisions by zero are run, and both the verdicts and the messages are compared with the runs. The record names commit, reviewer model, date, number of runs and outcome."
         - "Controls: planted analyzer errors are found, and a false claim hidden among the claims is rejected."
         - "One false statement fails the review, and v4.0.0 is not tagged."
+
+  - id: FEAT-121
+    type: feature
+    title: "scry reports no memory facts of its own, and calls a use after drop possible, not certain"
+    status: proposed
+    release: v4.0.0
+    tags: [soundness, claims]
+    description: >
+      Replaces, from v4.0.0 on, the first acceptance criterion of FEAT-034 and
+      the DefiniteFault part of FEAT-059's. Both old statements were wrong for
+      real programs.
+
+      Memory facts (FEAT-034): scry called a memory bounded that another module
+      can enlarge, and a module closed whose functions others can call. The
+      field `verified_premises` is gone. What meld claims is still passed on as
+      meld's claim, and scry still reports when a module claims that its memory
+      never grows but contains `memory.grow`.
+
+      Use after drop (FEAT-059): scry called a handle used after a drop a
+      certain fault, also in code that never runs and when the host had given
+      the same number to a new handle. scry still finds these places. It now
+      reports each as an UnprovenObligation, with the code
+      `possible-use-after-drop` or `possible-double-drop`.
+    links:
+      - type: satisfies
+        target: REQ-002
+      - type: traces-to
+        target: FEAT-034
+      - type: traces-to
+        target: FEAT-059
+    fields:
+      phase: phase-3
+      acceptance-criteria:
+        - "Given a module whose memory another module enlarges, or whose table another module calls into, When both run and scry analyzes the first, Then no output calls its memory bounded or the module closed (no_field_says_an_exported_memory_is_bounded, no_field_says_the_world_is_closed)."
+        - "Given a section that claims a memory never grows on a module that contains memory.grow, When scry analyzes it, Then a diagnostic names the contradiction (feat034_rejects_false_bounded_memory_premise)."
+        - "Given programs that use or drop a handle after a drop and run without a fault, When scry analyzes them, Then no advisory calls the fault certain (no_fault_is_called_certain_that_does_not_happen)."
 
   - id: FEAT-117
     type: feature

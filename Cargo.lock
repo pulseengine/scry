@@ -1617,16 +1617,18 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scry-host-tests"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "jsonschema",
+ "scry-sai-core",
  "scry-sai-octagon",
  "scry-sai-provenance",
  "scry-sai-taint",
  "serde",
  "serde_json",
  "wasmparser 0.263.0",
+ "wasmprinter",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
@@ -1634,18 +1636,18 @@ dependencies = [
 
 [[package]]
 name = "scry-sai-analyzer"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "scry-sai-core",
 ]
 
 [[package]]
 name = "scry-sai-bits"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-core"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "scry-sai-bits",
  "scry-sai-float",
@@ -1664,19 +1666,19 @@ dependencies = [
 
 [[package]]
 name = "scry-sai-float"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-handle"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-interval"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-lattice"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "bitflags",
  "scry-sai-octagon",
@@ -1685,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "scry-sai-mcp"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "scry-sai-core",
  "serde_json",
@@ -1694,34 +1696,34 @@ dependencies = [
 
 [[package]]
 name = "scry-sai-octagon"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-pentagon"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-poly"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-provenance"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-segment"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "scry-sai-interval",
 ]
 
 [[package]]
 name = "scry-sai-taint"
-version = "3.4.0"
+version = "4.0.0"
 
 [[package]]
 name = "scry-sai-viz"
-version = "3.4.0"
+version = "4.0.0"
 dependencies = [
  "cpp_demangle",
  "rustc-demangle",

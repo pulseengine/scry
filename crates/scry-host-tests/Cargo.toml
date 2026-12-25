@@ -42,13 +42,18 @@ jsonschema = { workspace = true }
 # FEAT-002: provenance round-trip + projection test (tests/provenance.rs)
 # exercises the pure meld<->scry boundary crate natively — the same
 # source the wasm32-wasip2 analyzer links — so the encode/decode/project
-# contract is falsifiable on the cargo path even while the live
-# component round-trip stays blocked by the wac/wasmtime-45 limitation.
+# contract can be tested without the component.
 scry-sai-provenance = { path = "../scry-provenance" }
 # Used by the provenance test to build a real Wasm module with a
 # `component-provenance` custom section and walk it back out with the
 # exact API the analyzer's pre-pass uses (Parser + CustomSection).
 wasmparser = { workspace = true }
+# The call-site test (tests/call_sites.rs) reads calls from the printed text.
+wasmprinter = { workspace = true }
+
+# #284: the differential test (tests/differential.rs) compares the analyzer's
+# claims with real runs.
+scry-sai-core = { path = "../scry-analyze-core" }
 
 # FEAT-009: native falsification of the shipped security-label lattice
 # (the same scry-taint crate wasm-lattice's WIT `label-*` exports

@@ -65,16 +65,13 @@ const FIXTURE_GUARD_BOUND: &[u8] = include_bytes!("../fixtures/fixture-10-guard-
 /// `octagon_transfer`/`classify_store`, `refine_octagon_rel`, `reduce_locals`,
 /// the lockstep octagon join/widen/narrow in loop_region) so they are covered.
 const FIXTURE_VAR_BOUND: &[u8] = include_bytes!("../fixtures/fixture-11-var-bound.wasm");
-/// FEAT-021 slice-1 shadow-stack fixtures — drive the stack-usage decisions
-/// (resolve_sp_global, detect_frame's prologue peephole, compute_stack_usage's
-/// sb_add/sb_max + recursion/Unknown branches) over the real analyzer core.
+/// FEAT-021 slice-1 shadow-stack fixtures — call chains, recursion and dynamic frames.
 const FIXTURE_STACK_CHAIN: &[u8] = include_bytes!("../fixtures/fixture-12-stack-chain.wasm");
 const FIXTURE_STACK_RECURSION: &[u8] =
     include_bytes!("../fixtures/fixture-13-stack-recursion.wasm");
 const FIXTURE_STACK_DYNAMIC: &[u8] = include_bytes!("../fixtures/fixture-14-stack-dynamic.wasm");
 const FIXTURE_STACK_ALLOCA: &[u8] = include_bytes!("../fixtures/fixture-15-stack-alloca.wasm");
-/// Self-measuring chain (two mutable i32 globals) — drives resolve_sp_global
-/// with multiple SP candidates + the min-recording global.get reads.
+/// Self-measuring chain (two mutable i32 globals) .
 const FIXTURE_STACK_MEASURED: &[u8] = include_bytes!("../fixtures/fixture-16-stack-measured.wasm");
 /// Exports + a dead function — drives the FEAT-022 export/start parsing and
 /// reachable-from-exports BFS decisions.
@@ -175,8 +172,7 @@ fn observe(r: &AnalysisResult) -> i32 {
             fold_value(v, &mut acc);
         }
     }
-    // FEAT-021: fold the shadow-stack result so the optimizer keeps the
-    // stack-usage decisions live (they are measured in scry-analyze-core).
+    // FEAT-021: fold the stack result like every other output.
     let fold_bound = |b: scry_analyze_core::StackBound, acc: &mut i64| {
         *acc = match b {
             scry_analyze_core::StackBound::Bytes(n) => acc.wrapping_add(n as i64),
@@ -184,7 +180,6 @@ fn observe(r: &AnalysisResult) -> i32 {
             scry_analyze_core::StackBound::Unknown => acc.wrapping_add(-2),
         };
     };
-    acc = acc.wrapping_add(r.stack_usage.sp_global.unwrap_or(0) as i64);
     fold_bound(r.stack_usage.max_stack_bytes, &mut acc);
     for f in &r.stack_usage.functions {
         acc = acc.wrapping_add(f.func_index as i64);

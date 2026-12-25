@@ -126,16 +126,15 @@ artifacts:
     status: implemented
     description: >
       proofs/rocq/CallGraph.v mechanizes the resolution soundness of the
-      call-graph construction (gated by the Rocq Formal Proofs CI job). Unit tests in
-      crates/scry-analyze-core/src/lib.rs pin the over-approximation
-      discipline at the edges where enumeration fails:
-      feat043_imported_table_indirect_is_unknown,
-      feat043_exported_table_indirect_is_unknown,
-      feat043_unenumerable_indirect_is_unknown (host-writable / growable
-      tables degrade to honest Unknown, never a too-small target set) and
-      feat036_indirect_call_forces_top. fixture-04-call-indirect exercises
+      call-graph construction (gated by the Rocq Formal Proofs CI job). Two tests in
+      crates/scry-host-tests/tests/statements.rs: with an incomplete list of
+      targets, an_incomplete_target_list_says_why checks that scry says so and
+      why; with a complete table, no_message_counts_fewer_targets_than_run
+      checks that no message names fewer targets than ran.
+      (Until v3.4.0 three feat043_* tests of the stack sizes were named here
+      too; they went with the stack sizes in v4.0.0.) fixture-04-call-indirect exercises
       the resolved path in the MC/DC corpus (crates/scry-mcdc/fixtures/).
-      Local run: cargo test -p scry-sai-core, all passing.
+      Local run: cargo test -p scry-host-tests --test statements.
     tags: [dev-v, call-graph]
     fields:
       method: analysis
@@ -192,10 +191,8 @@ artifacts:
       feat022_reachable_from_exports (crates/scry-analyze-core/src/lib.rs)
       checks the include/exclude behaviour on
       crates/scry-analyzer/test-fixtures/fixture-17-reachability.wat, and the
-      feat043_* honest-unknown tests protect contract fact (1)'s
-      superset property at the table edges; recursion flagging (contract fact
-      (2)) is exercised by fixture_13_stack_recursion_via_component
-      (crates/scry-host-tests/tests/soundness.rs). Local run:
+      test feat039_exported_table_func_is_reachable covers the superset
+      property for an exported table. Local run:
       cargo test -p scry-sai-core, all passing.
     tags: [dev-v, reachability, scry-001]
     fields:
@@ -349,9 +346,9 @@ artifacts:
       feat059_synthesizes_ranked_classes
       (crates/scry-analyze-core/src/lib.rs) checks advisories carry location,
       class, rationale, suggested action, and verification oracle, ranked by
-      class; feat059_potential_trap_is_never_a_definite_fault pins the
-      honesty split the requirement mandates (an unproven obligation is never
-      reported as a bug); feat059_clean_module_no_fault_advisories pins no
+      class; no_fault_is_called_certain_that_does_not_happen
+      (crates/scry-host-tests/tests/statements.rs) checks against real runs
+      that no advisory calls a bug certain; feat059_clean_module_no_fault_advisories pins no
       overclaim on clean input. Counterexample honesty (repro seeds, not
       reachability proofs): feat055_div_by_zero_counterexample_is_divisor_0,
       feat055_oob_counterexample_is_memory_size,

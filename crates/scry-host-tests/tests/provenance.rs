@@ -3,9 +3,7 @@
 //! This is the native falsifier for the provenance slice. It exercises the
 //! `scry-provenance` crate — the *same source* the `wasm32-wasip2`
 //! scry-analyzer component links — directly under `cargo test`, so the
-//! meld<->scry section contract is mechanically checked even though a live
-//! `analyze()` round-trip is still blocked by the wac-compose / wasmtime-45
-//! limitation documented in `tests/soundness.rs`.
+//! meld<->scry section contract is mechanically checked without the component.
 //!
 //! What it asserts (now against the `SCPV` v3 wire format, scry#63):
 //!

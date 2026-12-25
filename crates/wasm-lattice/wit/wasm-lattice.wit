@@ -198,7 +198,7 @@ interface domain {
 
     /// A confidentiality label drawn from the two-point lattice
     /// `low ⊑ high`. `high` over-approximates "may depend on a
-    /// declared secret source"; `low` means "provably public".
+    /// declared secret source"; `low` means "scry found no such dependence".
     enum label {
         low,
         high,

@@ -3,9 +3,7 @@
 //!
 //! The DBM algebra ships inside the `wasm-lattice` Wasm component, whose
 //! WIT `octagon-*` exports delegate to the pure `scry-octagon` crate.
-//! Because the live `analyze()` round-trip is still gated by the
-//! wac_compose / wasmtime-45 root-import limitation (see
-//! `tests/soundness.rs`), we falsify the *exact shipped relational code*
+//! We falsify the *exact shipped relational code*
 //! here on the native cargo path by exercising `scry-octagon` directly —
 //! the same crate the component compiles in. This is the octagon
 //! analogue of `tests/taint.rs` / `tests/provenance.rs`.

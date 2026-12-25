@@ -11,9 +11,8 @@ authors.workspace = true
 # scry-provenance. Compiles to wasm32-wasip2 (linked directly into the
 # self-contained scry-analyzer component, FEAT-013) AND natively (the
 # wasm-lattice component delegates its WIT `domain` exports to it, and
-# scry-host-tests falsifies it). The transfer functions are the same
-# ones whose soundness is mechanized in proofs/rocq/Soundness.v +
-# Region.v.
+# scry-host-tests falsifies it). proofs/rocq/Soundness.v and
+# Region.v are about hand-written models of it, not about this code.
 [lib]
 name = "scry_interval"
 path = "src/lib.rs"

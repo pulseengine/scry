@@ -820,7 +820,8 @@ artifacts:
       safety case is closed accordingly: a new dossier evidence node
       (Sn-005) supports the top-level goal G-001 and a mechanized-stack
       evidence node (Sn-006) supports the AI-soundness sub-goal G-002,
-      so G-001 is discharged with all three DO-333 technique classes
+      so G-001 was then taken as discharged (since v4.0.0 the dossier is
+      marked out of date and no longer counts) with all three DO-333 technique classes
       staffed (abstract interpretation by the scry analyzer + the
       FEAT-010/011 proofs, deductive proof by Verus/Rocq, model checking
       by Kani).

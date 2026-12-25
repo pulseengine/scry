@@ -79,11 +79,11 @@ than working around it here.
 | `fixture-09-loop-converge.wat`    | v1.5 (FEAT-016 slice-2a) real loop fixpoint: loop-written `m` converges to bounded `[0,7]` (vs slice-1 havoc ⊤) |
 | `fixture-10-guard-bound.wat`      | v1.6 (FEAT-016 slice-2b-i) guard refinement: guard-bounded counter `i` converges to bounded `[0,10]` (vs slice-2a widen-to-⊤) |
 | `fixture-11-var-bound.wat`        | v1.8 (FEAT-016 slice-2b-ii) octagon product: counter bounded by a VARIABLE relation `i<n` (n in a local) converges to `[0,10]` (vs interval/const-guard widen-to-⊤) |
-| `fixture-12-stack-chain.wat`      | v1.10 (FEAT-021 slice-1) shadow-stack bound: 3-deep call chain, frames 16/32/8 → worst-case 56 bytes (sound) |
-| `fixture-13-stack-recursion.wat`  | v1.10 (FEAT-021 slice-1) shadow-stack: self-recursion (call-graph SCC) → UNBOUNDED, never a finite under-count |
-| `fixture-14-stack-dynamic.wat`    | v1.10 (FEAT-021 slice-1) shadow-stack: dynamic (variable) frame → UNKNOWN, never zero |
-| `fixture-15-stack-alloca.wat`     | v1.10 (FEAT-021 slice-1) shadow-stack soundness regression: const frame + dynamic alloca → UNKNOWN, never the under-counted constant (clean-room finding) |
-| `fixture-16-stack-measured.wat`  | v1.11 (FEAT-021 slice-2b) LIVE kill-criterion: self-measuring chain (frames 32/16) → reported bytes(48) >= wasmtime-measured peak 48 |
+| `fixture-12-stack-chain.wat`      | v1.10 (FEAT-021 slice-1) shadow-stack bound: 3-deep call chain, frames 16/32/8. scry reports no stack size in this version |
+| `fixture-13-stack-recursion.wat`  | v1.10 (FEAT-021 slice-1) shadow-stack: self-recursion (call-graph SCC). No stack size in this version |
+| `fixture-14-stack-dynamic.wat`    | v1.10 (FEAT-021 slice-1) shadow-stack: dynamic (variable) frame. No stack size in this version |
+| `fixture-15-stack-alloca.wat`     | v1.10 (FEAT-021 slice-1) shadow-stack soundness regression: const frame + dynamic alloca. No stack size in this version |
+| `fixture-16-stack-measured.wat`  | v1.11 (FEAT-021 slice-2b) self-measuring chain (frames 32/16), real peak 48. No stack size in this version |
 | `fixture-17-reachability.wat`    | v1.12 (FEAT-022 slice-1) reachable-from-exports: exported→callee included, dead function excluded (sound superset) |
 | `fixture-18-operand-stack.wat`   | v1.13 (FEAT-023) per-pc abstract operand-stack: `42; 7; +` → stack top singleton 42 then 49, depth-2 `[42,7]` between (order/depth preserved, sound) |
 
@@ -105,19 +105,16 @@ Keep fixtures inside the v0.3 supported instruction set:
 * **Region-aware memory** (v0.3 FEAT-005, when the address operand
   is a singleton i32 interval — the canonical base+offset pattern):
   `i32.load`, `i32.store`, `i64.load`, `i64.store`. The fixture's
-  `.md` should record whether each memory op is expected to emit
-  an `Info` (bounds-check elision safe) or `Warning` (cannot
-  prove in-region) diagnostic. Non-singleton addresses still
+  `.md` should record the expected verdict (`trap-checks`) of each
+  memory op. Non-singleton addresses still
   hit the v0.2 fallback (`UnsoundnessFallback` + locals scrubbed
   to top), which is also a valid thing to demonstrate.
 * **Call-graph** (v0.4 FEAT-006): `call` (direct, single-target
   edge) and `call_indirect` (resolved via the parsed table + the
   top-of-stack index interval). The fixture's `.md` should record
   the expected `call-graph` edges (caller / pc / resolved-targets /
-  soundness) and whether each `call_indirect` emits an `Info`
-  (constrained index, precise) or `Warning` (unconstrained index,
-  whole-table over-approximation). Neither emits
-  `UnsoundnessFallback`; neither scrubs locals.
+  soundness). With a known table, neither emits a diagnostic or
+  scrubs locals.
 * **Interprocedural summaries** (v0.5 FEAT-007): a `call` to a small
   non-recursive callee with concrete argument intervals now applies a
   context-sensitive re-evaluation of the callee and pushes the precise

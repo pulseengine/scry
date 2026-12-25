@@ -1228,6 +1228,13 @@ artifacts:
       A concrete resource bound strengthens the v2.0 qualification dossier
       (G-005) with the WCSU evidence assessors expect alongside WCET.
 
+      WITHDRAWN 2026-12-19: scry reports every stack size as unknown, with a
+      reason. The bound could be below the real depth in every published version
+      (v1.10.0 to v3.4.0), and two repaired versions still failed a cold review
+      on hand-written modules. The evidence below describes those versions and
+      no longer supports a claim. A redesign needs a new acceptance criterion
+      for stores below the stack pointer.
+
       EVIDENCE (v1.10.0 — slice-1 per DD-016, feature STILL proposed): landed in
       scry-analyze-core — global-section parsing identifies the mutable-i32
       __stack_pointer (resolve_sp_global); a frame-size detector recognises the
@@ -1817,6 +1824,13 @@ artifacts:
       has verified `bounded_memory`, the default region's size is an EXACT bound
       (not just the declared minimum), so an access provably past it is a
       definite out-of-bounds rather than a conservative "cannot prove".
+
+      Changed in v4.0.0: `verified_premises` is removed. A module without
+      function imports can still be called and changed from outside, and an
+      exported memory can be grown by others, so scry's own answer said more
+      than it had checked. The diagnostic about a contradicted premise stays.
+      FEAT-121 replaces the first criterion below since 2026-12-24; the text is
+      kept as it was accepted.
     tags: [capability, interop, provenance, soundness, v2.x]
     fields:
       phase: phase-2
@@ -1824,6 +1838,8 @@ artifacts:
         - "Given any module, When scry analyzes it, Then AnalysisResult.verified_premises reports scry's own determination: bounded_memory = (no memory.grow), closed_world = (no functional imports) — derived by scry, independent of any meld premise."
         - "Given a v3 provenance section asserting bounded_memory=true on a module that contains memory.grow, When scry analyzes it, Then scry emits a diagnostic flagging the meld↔scry disagreement and does not adopt the false premise."
     links:
+      - type: traces-to
+        target: FEAT-121
       - type: traces-to
         target: FEAT-032
       - type: traces-to
@@ -1866,6 +1882,7 @@ artifacts:
       acceptance-criteria:
         - "Given a function called only with arguments in a bounded range, When scry analyzes the module, Then that function's emitted parameter invariants reflect the join of all call-site argument ranges (⊤ when any caller is unresolved) — sound over every reachable call."
         - "Given a module that bears a funcref container (declares/imports any table, or uses any ref.func in a function body, a global init expr, or an element-segment item — the only origins of a funcref to a defined function), When scry analyzes it, Then EVERY function's parameter ranges are ⊤ — scry never narrows a parameter on direct-call evidence alone while an unmodelled indirect or host caller could exist. (Four clean-room soundness findings across three adversarial passes: under-reported table targets, exported funcref table, edge-less return_call_indirect/call_ref, and ref.func in a global init expr; covered by feat036_indirect_call_forces_top, feat036_exported_table_forces_top, feat036_ref_func_forces_top, feat036_global_init_ref_func_forces_top.)"
+        - "Given a direct call that the interpreter did not analyse to convergence (inside a havoc'd if or typed block, a tail call, or any call in a function that degraded), When scry analyzes the module, Then the callee's parameter ranges are ⊤; and a havoc'd region without a call to the callee does not cost the range. (#283, found 2026-12-18 and present since v2.2.0; covered by feat036_call_sites_the_interpreter_skips_still_count and feat036_unrelated_havoc_keeps_the_range.)"
     links:
       - type: traces-to
         target: REQ-004

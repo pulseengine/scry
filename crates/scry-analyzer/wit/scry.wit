@@ -3,7 +3,7 @@
 // v1.1 WIT world (FEAT-013 / DD-011). Hand-derived from spar/scry.aadl
 // (see DD-010). Through v1.0 this world IMPORTED the `domain` interface
 // from `pulseengine:wasm-lattice`; wac's `--import-dependencies` left
-// that as a root-level component import, which wasmtime 45 rejects, so
+// that as a root-level component import, which wasmtime 45 rejected, so
 // the composed `analyze()` could never run (the v1.0.1 open finding).
 //
 // v1.1 makes the analyzer self-contained: the interval/region algebra is
@@ -60,13 +60,7 @@ interface analyzer {
         /// i64 value abstracted as an integer interval.
         i64-interval(interval),
         /// i32 value carrying a region tag (region-id + offset
-        /// interval). Created by the analyzer when an
-        /// `i32.const N; i32.const k; i32.add` pattern is
-        /// recognised as a base-plus-offset pointer; consumed
-        /// by `i32.load` / `i32.store` to prove bounds-check
-        /// elision is safe. See FEAT-005. Payload is the
-        /// locally-defined `region-pointer-payload` (same
-        /// shape as the lattice's `region` record).
+        /// interval). This version never returns it.
         region-pointer(region-pointer-payload),
         /// Anything else (i.e. anything outside the v0.1 scope).
         unknown,
@@ -79,7 +73,10 @@ interface analyzer {
         value: abstract-value,
     }
 
-    /// All locals at one program point in one function.
+    /// All locals after the operator at `pc` in one function, where control goes
+    /// on to the next operator. After a `br_if`: where it was not taken.
+    /// At a function's final `end`: only runs that fall through to it, not those
+    /// that return or branch out earlier.
     record program-point {
         func-index: u32,
         pc: u32,
@@ -127,7 +124,7 @@ interface analyzer {
     /// `region-pointer-payload` vs the lattice's `region`. Conversion
     /// is trivial (same two cases) and performed inside the analyzer.
     enum security-label {
-        /// Provably public.
+        /// Does not depend on a declared secret, as far as scry can tell.
         low,
         /// May depend on a declared secret source (sound top).
         high,
@@ -139,9 +136,10 @@ interface analyzer {
     /// Applied per analyzed function — each function's parameter
     /// labels are seeded `high` for the indices in `high-params`
     /// (`low` otherwise), and at function exit a result slot whose
-    /// index is in `low-results` carrying the `high` label is a
-    /// noninterference violation. An empty policy (no high-params)
-    /// taints nothing and reports nothing.
+    /// index is in `low-results` carrying the `high` label gives a
+    /// `taint-finding`. Without `high-params` a
+    /// finding is still possible: where scry gives up, everything counts as
+    /// `high`.
     record taint-policy {
         /// Parameter indices treated as High sources on every
         /// analyzed function's entry.
@@ -162,7 +160,8 @@ interface analyzer {
         /// `invalid-config` error. Default if not set by the caller: 3.
         /// With nested loops a higher value can take much longer.
         widening-threshold: option<u32>,
-        /// Whether to emit diagnostics for unsupported instructions.
+        /// Whether to emit diagnostics for unsupported instructions
+        /// and other places where scry gives up.
         /// A malformed `component-provenance` section is reported
         /// either way.
         emit-diagnostics: bool,
@@ -178,17 +177,19 @@ interface analyzer {
     /// for a constant `call_indirect` index or a direct `call`)
     /// or an over-approximation (the whole table when the index
     /// interval is unconstrained), but it never under-approximates.
-    /// `unsound-fallback` is retained for call sites the analyzer
-    /// genuinely could not resolve and had to degrade (it should
-    /// not occur for `call` / `call_indirect` as of FEAT-006, but
-    /// the variant stays in the WIT so a future construct that
-    /// cannot be resolved soundly has a place to land).
+    /// `unsound-fallback` marks a `call_indirect` through a table whose
+    /// contents scry does not know: the list of targets can be incomplete.
+    /// All of this is about the WebAssembly module. A compiler that puts the
+    /// tables into memory the module can write breaks it.
     enum soundness-tag {
         sound,
         unsound-fallback,
     }
 
     /// One resolved edge in the module's call graph (FEAT-006).
+    /// The call graph has exactly one edge for every call operator written in
+    /// the module's defined functions, direct or indirect, in dead code too. It is
+    /// not limited to functions reachable from the exports.
     /// Produced by the value-domain abstract interpretation of the
     /// operand stack at each call site (the Paccamiccio et al. 2024
     /// technique, AC-008): for `call_indirect` the top-of-stack
@@ -208,9 +209,8 @@ interface analyzer {
         /// The resolved set of callee function indices. For a
         /// direct call this is a single entry; for `call_indirect`
         /// it is every table entry in the resolved index range.
-        /// An empty set means the call is provably unreachable
-        /// (the index interval did not intersect the table) — a
-        /// sound, precise result.
+        /// With `sound`, an empty set means that no function is called here:
+        /// the code does not run, or the call traps.
         resolved-targets: list<u32>,
         /// Soundness classification (see `soundness-tag`).
         soundness: soundness-tag,
@@ -254,12 +254,20 @@ interface analyzer {
         /// False means every call site uses the context-insensitive
         /// summary above (recursive, oversized, or import callees).
         context-sensitive: bool,
-        /// True iff the function is in a non-trivial call-graph SCC
-        /// (self- or mutually-recursive). Recursive functions always
+        /// True iff scry sees a cycle through this function in the module's
+        /// call graph. A call back in through an import is not seen, so
+        /// `false` does not rule recursion out. Recursive functions always
         /// use the context-insensitive `top`-summary computed with
         /// widening at the recursion frontier — sound and terminating,
         /// never the context-sensitive re-eval path.
         recursive: bool,
+    }
+
+    /// A function body's byte span in the fused module (FEAT-032 / v3),
+    /// for DWARF address remapping. Optional per origin.
+    record code-range {
+        start: u32,
+        end: u32,
     }
 
     /// One fused-module function's origin (FEAT-002 / DD-002). Decoded
@@ -269,13 +277,6 @@ interface analyzer {
     /// function-origin map of DD-002 variant (b.1) — resource/handle
     /// shapes are NOT carried here (scry derives those from the
     /// original component sources directly).
-    /// A function body's byte span in the fused module (FEAT-032 / v3),
-    /// for DWARF address remapping. Optional per origin.
-    record code-range {
-        start: u32,
-        end: u32,
-    }
-
     record component-origin {
         /// Index of the function in the fused Core Wasm module. This is
         /// the same index scry's `program-point.func-index` and
@@ -294,17 +295,18 @@ interface analyzer {
         code-range: option<code-range>,
     }
 
-    /// The fusion premises meld asserts by construction (FEAT-032 /
-    /// scry#63) — facts scry cannot soundly assume on its own but that
-    /// hold after fusion. A consumer may use them as sound analysis
-    /// assumptions.
+    /// What the `component-provenance` section claims about the module
+    /// (FEAT-032). These are the producer's claims. scry does not check them,
+    /// except that it reports a `bounded-memory` claim on a module with
+    /// `memory.grow`, and it uses neither for its own results.
     record fusion-premises {
-        /// No `memory.grow` in the fused core → fixed linear memory.
+        /// The producer claims that the module has no `memory.grow`. Another
+        /// module or the host can still enlarge a memory that is imported or
+        /// exported.
         bounded-memory: bool,
-        /// In `component-provenance`: meld says it internalised all
-        /// cross-component imports. In `verified-premises`: scry saw no
-        /// imported function. Neither rules out that the host changes an
-        /// imported or exported memory, table or global.
+        /// The producer claims that it resolved all imports between the fused
+        /// components. Whatever the module still imports or exports can be
+        /// changed from outside.
         closed-world: bool,
     }
 
@@ -314,11 +316,11 @@ interface analyzer {
     /// with no section yields `none`, and a malformed section is reported
     /// via a `diagnostic` and also yields `none` (never a partial parse).
     record component-provenance {
-        /// Fusion premises meld asserts by construction (header of the
-        /// v3 section).
+        /// The producer's claims (header of the v3 section).
         premises: fusion-premises,
-        /// SHA-256 of the fused module the section was emitted for (raw
-        /// 32 bytes), binding the section to its module.
+        /// SHA-256 of the fused module, as the section states it (raw 32
+        /// bytes). scry compares it with nothing and does not check the
+        /// origins either.
         fused-module-sha256: list<u8>,
         /// One entry per fused-module function meld recorded, in file
         /// order. The byte format is defined by the `scry-provenance`
@@ -326,88 +328,82 @@ interface analyzer {
         origins: list<component-origin>,
     }
 
-    /// Full analyzer output for one analyze call. v0.4 (FEAT-006)
-    /// adds the `call-graph` field: the list of resolved call-site
-    /// edges discovered during the abstract interpretation. v0.5
-    /// (FEAT-007) adds `function-summaries`: the per-function abstract
-    /// summary computed bottom-up over the call graph. v0.7 (FEAT-002)
-    /// adds the optional `provenance` field: the decoded
-    /// `component-provenance` map when the fused module carried one. All
-    /// fields are additive over the earlier shape — consumers that only
-    /// read `invariants` / `diagnostics` keep working.
-    /// How a noninterference finding's High value reached a Low sink
-    /// (FEAT-009, v0.8).
-    enum taint-finding-kind {
-        /// The Low-declared result carries the High label via an
-        /// explicit data flow (a High source value computed through
-        /// arithmetic / copies into the result).
-        high-result-explicit,
-        /// The Low-declared result carries the High label via an
-        /// implicit flow — assigned under a control-context tainted
-        /// High (inside a branch whose guard depended on a secret).
-        /// This is the case that distinguishes a sound noninterference
-        /// analysis from plain explicit-flow taint.
-        high-result-implicit,
-    }
-
-    /// One noninterference finding (FEAT-009): a declared Low sink that
-    /// carries the High label, i.e. a sound information-flow violation
-    /// under termination-insensitive assumptions. Soundness (REQ-001,
-    /// AC-007): every concrete High→Low flow is covered — the absence
-    /// of any finding implies noninterference. False alarms are
-    /// possible; missed real flows are not.
+    /// A result declared `low` where scry cannot rule out that it depends on a
+    /// `high` parameter (FEAT-009). Not a claim that it does. An empty list is
+    /// meant to say that no result does, apart from whether the function ends.
     record taint-finding {
-        /// Function whose result violates the policy.
+        /// Function with that result.
         func-index: u32,
-        /// Program-counter offset of the violating site (the function
-        /// `end` for a result-at-exit finding).
+        /// Offset of the function's final `end`.
         pc: u32,
-        /// How the High value reached the Low sink.
-        kind: taint-finding-kind,
-        /// Label of the offending value (always `high` for a finding).
+        /// Always `high`.
         source-label: security-label,
-        /// Declared label of the sink it reached (always `low`).
+        /// Always `low`.
         sink-label: security-label,
         /// Human-readable description (which result index, etc.).
         message: string,
     }
 
-    /// A worst-case shadow-stack bound (FEAT-021). `bytes` is a sound finite
-    /// over-approximation; `unbounded` marks a recursion SCC; `unknown` marks
-    /// an unrecognised / dynamic frame. Both `unbounded` and `unknown` mean
-    /// "no finite bound proven" — never treated as zero.
+    /// A worst-case stack size (FEAT-021). This version always reports
+    /// `unknown`, which means that no size was determined, not that the module
+    /// is fine.
     variant stack-bound {
         bytes(u64),
         unbounded,
         unknown,
     }
 
-    /// Per-function shadow-stack facts (FEAT-021): the function's own frame
-    /// and its whole-subtree worst case (this frame plus the deepest reachable
-    /// callee chain).
+    /// The stack of one function: its own frame, and with everything it calls.
     record function-stack {
         func-index: u32,
         frame: stack-bound,
         max-stack: stack-bound,
     }
 
-    /// Worst-case shadow-stack usage of the module (FEAT-021): the deepest
-    /// weighted path through the call graph, each function weighted by the
-    /// frame its prologue subtracts from the `__stack_pointer` global. Guest
-    /// shadow-stack only (host/WASI frames are out of scope).
+    /// Stack usage of the module in linear memory (FEAT-021). Versions 1.10.0
+    /// to 3.4.0 reported sizes here that could be too small, so every figure is
+    /// `unknown` until the analysis is redesigned.
     record stack-usage {
-        /// The identified `__stack_pointer` global, or absent if the module
-        /// has no shadow stack / it could not be identified.
-        sp-global: option<u32>,
+        /// One entry for every function the module defines.
         functions: list<function-stack>,
         max-stack-bytes: stack-bound,
+        /// Why there are no figures.
+        reason: string,
     }
 
+    /// What a `trap-check` is about.
+    enum trap-kind {
+        /// Division or remainder by zero.
+        div-by-zero,
+        /// The smallest number divided by -1.
+        signed-overflow,
+        /// A memory access past the end of the memory.
+        out-of-bounds,
+    }
+
+    enum trap-verdict {
+        /// scry shows that this trap cannot happen here.
+        proven-safe,
+        /// scry does not know. Not a claim that it happens.
+        potential-trap,
+    }
+
+    /// One way one operator can trap.
+    record trap-check {
+        func-index: u32,
+        pc: u32,
+        /// The operator, e.g. `i32.load`.
+        op: string,
+        kind: trap-kind,
+        verdict: trap-verdict,
+    }
+
+    /// Everything one `analyze` call returns.
     record analysis-result {
         invariants: invariant-bundle,
         diagnostics: list<diagnostic>,
         /// Resolved call graph: one `call-edge` per `call` /
-        /// `call_indirect` site visited during analysis.
+        /// `call_indirect` site in the module.
         call-graph: list<call-edge>,
         /// Per-function abstract summaries (FEAT-007): one entry per
         /// defined (non-import) function, computed bottom-up over the
@@ -417,26 +413,26 @@ interface analyzer {
         /// the analyzed module carried a well-formed
         /// `component-provenance` custom section emitted by meld.
         provenance: option<component-provenance>,
-        /// Noninterference findings (FEAT-009): one per declared Low
-        /// sink that carries the High label. Empty when no
-        /// `taint-policy` was configured or no violation was found.
+        /// One entry per result that may depend on a secret (FEAT-009). Also
+        /// empty when no `taint-policy` was given.
         taint-findings: list<taint-finding>,
-        /// Worst-case shadow-stack bound (FEAT-021): per-function frames and
-        /// the module's `max-stack-bytes`.
+        /// No stack sizes in this version, see `stack-usage`.
         stack-usage: stack-usage,
-        /// Fusion premises scry verified for ITSELF by inspecting the module
-        /// (FEAT-034, verify-not-trust): `bounded-memory` = no `memory.grow`,
-        /// `closed-world` = no functional imports. scry's own sound facts,
-        /// independent of any meld-provided `provenance.premises`.
-        verified-premises: fusion-premises,
+        /// Every division, remainder, load and store, with scry's verdict. This
+        /// is the answer to "is this access safe?"; `diagnostics` never say so.
+        /// All other operators that can trap get no entry, for example
+        /// `unreachable`, `call_indirect`, the float-to-integer conversions
+        /// (`i32.trunc_f32_s`), and bulk memory, table and atomic operators.
+        trap-checks: list<trap-check>,
     }
 
     /// Reasons an analyze call can fail without producing a partial
     /// invariant bundle. Soundness-affecting issues during a
     /// successful run are reported via `diagnostic`, not here.
     variant analyze-error {
-        /// The input bytes did not decode as a valid Wasm module.
-        invalid-module(string),
+        /// scry cannot read the input: it is not a valid core module, or it
+        /// uses a proposal that this build does not read.
+        unreadable-module(string),
         /// Configuration was inconsistent (e.g. widening-threshold = 0).
         invalid-config(string),
         /// Internal analyzer invariant broken. Indicates a bug in
@@ -447,13 +443,11 @@ interface analyzer {
     /// Run the v0.1 interval-domain abstract interpreter on the
     /// given Wasm Core Model module and return per-instruction
     /// abstract invariants for i32/i64 locals along with any
-    /// diagnostics. Implemented atop the
-    /// `pulseengine:wasm-lattice/domain` interface for all
-    /// lattice operations and transfer functions.
+    /// diagnostics.
     ///
-    /// Sound: every concrete reachable state of `module-bytes` is
-    /// captured by the returned abstract state. False alarms are
-    /// possible; missed real behaviour is not (see DD-005, REQ-001).
+    /// The aim is that the returned state covers every state that a run can
+    /// reach (DD-005, REQ-001), with false alarms allowed. Released versions
+    /// have had bugs that broke this; see the changelog.
     analyze: func(
         module-bytes: list<u8>,
         config: analysis-config,
@@ -464,7 +458,7 @@ world scry {
     // v1.1 (FEAT-013): no cross-component import — the analyzer is
     // self-contained (interval/region/taint/octagon algebra are Rust
     // crate deps), so the only imports are WASI, injected by wit-bindgen.
-    // This is what lets wasmtime 45 instantiate the composed artifact and
+    // This is what lets wasmtime instantiate the composed artifact and
     // run analyze() (the v1.0.1 open finding, closed).
     export analyzer;
 }

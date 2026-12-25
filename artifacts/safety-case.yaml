@@ -271,6 +271,8 @@ artifacts:
     title: Six-domain credit dossier (FEAT-011) — assembled per-standard regulatory-coverage evidence
     status: draft
     description: >
+      OUT OF DATE since v4.0.0, kept as history. The page itself says not to use
+      it as evidence, so G-001 must not be argued from this node.
       The v1.0 credit dossier (docs/credit-dossier-v1.md,
       DOC-CREDIT-DOSSIER-V1) is the assembled evidence for the top-level
       goal G-001: a per-standard (DO-178C/DO-333, ISO 26262-6, IEC 61508,
@@ -283,7 +285,7 @@ artifacts:
     fields:
       evidence-type: analysis
       evidence-ref: "docs/credit-dossier-v1.md (DOC-CREDIT-DOSSIER-V1); rivet matrix; release.yml compliance-evidence tarball (cosign keyless OIDC)"
-      confidence: high
+      confidence: low
     links:
       - type: supports
         target: G-001

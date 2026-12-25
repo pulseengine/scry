@@ -3,8 +3,7 @@
 ;; A self-recursive function: the call graph has a self-edge, so $rec is a
 ;; (non-trivial) SCC. Recursion through a linear-memory shadow stack has no
 ;; finite bound without a ranking-function/termination argument (DD-016
-;; guardrail 2), so scry must report the worst-case shadow-stack usage as
-;; UNBOUNDED — never a finite under-count.
+;; guardrail 2). Since v4.0.0 scry reports `unknown` for every stack size.
 (module
   (global (mut i32) (i32.const 65536))   ;; global 0 = __stack_pointer
 

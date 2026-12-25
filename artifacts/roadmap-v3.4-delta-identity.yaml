@@ -46,6 +46,9 @@ artifacts:
       while the JSON carries the count — the same split FEAT-077 shipped for
       `build_local`. Adding a rows array to the JSON would be a new feature,
       not this one.
+
+      Changed in v4.0.0: removed together with the delta view (FEAT-072).
+      The field `ident_survives_own_edit` stays.
     tags: [ai-agent, identity, honesty, delta, fix-verify-loop, scry122, v3.4]
     fields:
       phase: phase-3

@@ -3,6 +3,8 @@
 //! Modes:
 //!   ./publish verify   — `cargo package` every publishable crate in
 //!                        dependency order, fail on first error.
+//!   ./publish dry-run  — `cargo publish --dry-run` for all of them in one
+//!                        call; uploads nothing and needs no token.
 //!   ./publish publish  — `cargo publish` every publishable crate in
 //!                        dependency order; retries up to 10 times to
 //!                        ride out crates.io index-propagation lag.
@@ -66,7 +68,9 @@ struct Krate {
 }
 
 fn main() {
-    let mode = env::args().nth(1).expect("usage: publish {verify|publish}");
+    let mode = env::args()
+        .nth(1)
+        .expect("usage: publish {verify|dry-run|publish}");
 
     let ws_version = read_workspace_version();
     let crates: Vec<Krate> = CRATES_TO_PUBLISH
@@ -87,8 +91,9 @@ fn main() {
 
     match mode.as_str() {
         "verify" => verify(&crates),
+        "dry-run" => dry_run(&crates),
         "publish" => publish_all(crates),
-        other => panic!("unknown command: {other}; expected verify|publish"),
+        other => panic!("unknown command: {other}; expected verify|dry-run|publish"),
     }
 }
 
@@ -138,6 +143,19 @@ fn verify(crates: &[Krate]) {
         std::process::exit(1);
     }
     println!("\nAll {} crates passed cargo package.", crates.len());
+}
+
+fn dry_run(crates: &[Krate]) {
+    let status = Command::new("cargo")
+        .args(["publish", "--dry-run", "--locked"])
+        .args(crates.iter().flat_map(|k| ["-p", k.name.as_str()]))
+        .status()
+        .expect("invoke cargo");
+    if !status.success() {
+        eprintln!("\ndry run failed: {status}");
+        std::process::exit(1);
+    }
+    println!("\nAll {} crates passed the dry run.", crates.len());
 }
 
 fn publish_all(mut crates: Vec<Krate>) {

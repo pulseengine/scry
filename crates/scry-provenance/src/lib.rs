@@ -11,9 +11,9 @@
 //!
 //! v3 (scry#63 / meld#313) makes scry's binary format the canonical wire shape
 //! both sides build to. It adds, over the original v1: the two **fusion
-//! premises** meld knows by construction (carried in the fixed header so a
+//! premises** meld claims (carried in the fixed header so a
 //! consumer reads them without walking entries), a `fused_module_sha256`
-//! binding the section to its module, a UTF-8 (length-prefixed) `component_id`
+//! naming the module (this crate does not compare it), a UTF-8 (length-prefixed) `component_id`
 //! (meld's string id), and an optional per-entry `code_range` (the function
 //! body's byte span, for DWARF address remapping).
 //!
@@ -23,7 +23,7 @@
 //! 4       1       version = 3              (decoder dispatches AFTER magic)
 //! 5       1       bounded_memory : 0|1     premise: no memory.grow in fused core
 //! 6       1       closed_world   : 0|1     premise: cross-component imports internalised
-//! 7       32      fused_module_sha256      raw bytes, binds section ↔ module
+//! 7       32      fused_module_sha256      raw bytes, names the module; not compared
 //! 39      4       entry_count : u32 LE
 //! 43      …       entries[entry_count], each (variable length):
 //!                   0  4        fused_func_index  : u32 LE
@@ -65,17 +65,16 @@ pub const FORMAT_VERSION: u8 = 3;
 /// 1 (closed_world) + 32 (sha256) + 4 (entry_count).
 const HEADER_LEN: usize = 43;
 
-/// The fusion premises meld asserts by construction — facts scry cannot soundly
-/// assume on its own but that hold after fusion. Carried in the section header
-/// (scry#63). Absent ⇒ a consumer stays conservative; here they are always
-/// present in v3.
+/// The fusion premises, as the producer claims them in the section header
+/// (scry#63). They can be wrong, and scry uses neither for its results. It
+/// reports a bounded-memory claim on a module with `memory.grow`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FusionPremises {
-    /// No `memory.grow` in the fused core → linear memory is fixed-size. Lets
-    /// the analyzer drop grow-reachability widening.
+    /// Claim: the fused module has no `memory.grow`. A host or another module can
+    /// still enlarge a memory that is imported or exported.
     pub bounded_memory: bool,
-    /// All cross-component imports internalised → no external mutation of fused
-    /// state between components. Lets the analyzer tighten reachability.
+    /// Claim: all imports between the fused components are resolved. What the
+    /// module still imports or exports can be changed from outside.
     pub closed_world: bool,
 }
 

@@ -83,21 +83,7 @@ covers the whole table).
 ## Expected diagnostics
 
 Beyond the lattice-probe `Info` the analyzer emits on every run
-(unchanged), the two `call_indirect` sites produce:
-
-```
-severity: Info
-func_index: 3
-pc: 1
-message: "call_indirect resolved to 1 target(s) (sound; type 0, 3-entry table)"
-```
-
-```
-severity: Warning
-func_index: 4
-pc: 1
-message: "call_indirect index unconstrained — 3 targets (whole-table over-approximation over a 3-entry table; sound)"
-```
+(unchanged), there are none: the targets are in `call-graph`.
 
 **No `UnsoundnessFallback` is emitted** for either `call_indirect`,
 and locals are NOT scrubbed to top — this is the structural FEAT-006

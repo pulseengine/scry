@@ -18,7 +18,6 @@
 //! }
 //! let has_cycle = r.function_summaries.iter().any(|s| s.recursive);
 //! let reachable = &r.reachable_from_exports; // sound superset; prune the rest
-//! let stack = r.stack_usage.max_stack_bytes;  // Bytes(n) | Unbounded | Unknown
 //! ```
 //!
 //! Every result type ([`AnalysisResult`], [`CallEdge`], [`FunctionSummary`],
@@ -73,13 +72,13 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
-use wasmparser::{Operator, Parser, Payload};
+use wasmparser::{MemArgTarget, Operator, Parser, Payload};
 
 // The pure meld<->scry boundary crate (DD-002 / FEAT-002 / FEAT-032): the
 // binary format of the `component-provenance` v3 custom section plus the
@@ -116,7 +115,13 @@ pub struct LocalInvariant {
     pub value: AbstractValue,
 }
 
-/// Mirror of WIT `program-point`. The abstract state at one pc in one function.
+/// Mirror of WIT `program-point`. The abstract state after the operator at `pc`,
+/// where control goes on to the next one. After a `br_if` that is the state in
+/// which the branch was not taken.
+///
+/// At a function's final `end` it covers only runs that reach that `end` by falling
+/// through, not those that return or branch out earlier. So it is not the state
+/// on every exit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramPoint {
     pub func_index: u32,
@@ -180,8 +185,8 @@ pub struct LinearTerm {
     pub coeff: i64,
 }
 
-/// FEAT-062: a surfaced linear-memory content cell at a program point — every
-/// offset in `[lo, hi)` is constrained to `value`. Mirrors the internal
+/// FEAT-062: a surfaced linear-memory content cell at a program point — the i32
+/// loaded at any offset in `[lo, hi)` is in `value` (the i32, not the byte). Mirrors the internal
 /// `scry_segment::Seg`; offsets outside all cells are unconstrained (⊤).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemSegment {
@@ -248,7 +253,7 @@ pub struct Diagnostic {
 /// `low ⊑ high`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecurityLabel {
-    /// Provably public.
+    /// Does not depend on a declared secret, as far as scry can tell.
     Low,
     /// May depend on a declared secret source (sound top).
     High,
@@ -269,7 +274,7 @@ pub struct TaintPolicy {
 ///
 /// [`AnalysisConfig::default()`] is the normal entry-point config for a library
 /// consumer: default widening, no diagnostics, no taint policy — i.e. just the
-/// intervals / call-graph / stack / reachability results.
+/// intervals / call-graph / reachability results.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct AnalysisConfig {
     /// Fixpoint iterations per loop header before widening, from 1 to
@@ -284,6 +289,8 @@ pub struct AnalysisConfig {
 
 /// Mirror of WIT `soundness-tag` (FEAT-006). Classification of a call-graph
 /// edge's resolved target set.
+/// `Sound` is about the WebAssembly module. A compiler that puts the tables into
+/// memory the module can write breaks it: the entries can then change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundnessTag {
     Sound,
@@ -324,8 +331,10 @@ pub struct FunctionSummary {
     /// funcref container: one that declares/imports ANY table OR uses any
     /// `ref.func`. (A funcref to a defined function can only originate from a
     /// table or a `ref.func`; with neither present, no indirect or host
-    /// dispatch is possible, so the recorded direct calls are the complete
-    /// caller set.) Otherwise each entry is the join over all direct call
+    /// dispatch is possible, so the direct calls are the complete caller set.)
+    /// It is also `Unknown` when a direct call site was not analysed: inside a
+    /// havoc'd `if` or typed block, a tail call, or in a function that degraded.
+    /// Otherwise each entry is the join over all direct call
     /// sites — an over-approximation of the parameter's incoming value across
     /// every reachable call (never narrower than some reachable call permits).
     /// Library-only.
@@ -349,41 +358,31 @@ pub struct ComponentOrigin {
 /// module-binding hash, and the function-origin table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentProvenance {
-    /// Fusion premises meld asserts by construction (scry#63). A consumer may
-    /// use these as sound analysis assumptions; absent ⇒ stay conservative.
+    /// What the producer claims about the module (scry#63). scry reports
+    /// a bounded-memory claim on a module with `memory.grow`, and checks nothing else.
     pub premises: FusionPremises,
-    /// SHA-256 of the fused module the section was emitted for.
+    /// SHA-256 of the fused module, as the section states it. Not compared.
     pub fused_module_sha256: [u8; 32],
     pub origins: Vec<ComponentOrigin>,
 }
 
-/// Mirror of WIT `taint-finding-kind` (FEAT-009).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaintFindingKind {
-    /// High value reached a Low sink via an explicit data flow.
-    HighResultExplicit,
-    /// High value reached a Low sink via an implicit (control) flow.
-    HighResultImplicit,
-}
-
-/// Mirror of WIT `taint-finding` (FEAT-009). One noninterference finding.
+/// Mirror of WIT `taint-finding` (FEAT-009). A result that should not depend on
+/// a secret, where scry cannot rule that out. Not a claim that it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaintFinding {
     pub func_index: u32,
     pub pc: u32,
-    pub kind: TaintFindingKind,
     pub source_label: SecurityLabel,
     pub sink_label: SecurityLabel,
     pub message: String,
 }
 
-/// A worst-case shadow-stack bound (FEAT-021 slice-1). `Bytes(n)` is a sound
-/// finite over-approximation; `Unbounded` marks a recursion SCC (no finite
-/// bound provable without a ranking function); `Unknown` marks a frame we
-/// could not recognise (dynamic `alloca`, an unrecognised prologue, an
-/// unresolved `call_indirect` / host edge, or an ambiguous stack-pointer
-/// global). For a SOUND bound both `Unbounded` and `Unknown` mean "no finite
-/// bound proven" — neither is ever treated as zero.
+/// Why [`StackUsage`] has no figures.
+pub const NO_STACK_FIGURES: &str = "scry gives no stack sizes in this version: earlier figures could be too small. \
+     This says nothing about how much stack the module needs";
+
+/// A worst-case stack size (FEAT-021). This version always reports `Unknown`,
+/// which means that no size was determined, not that the module is fine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackBound {
     Bytes(u64),
@@ -391,9 +390,7 @@ pub enum StackBound {
     Unknown,
 }
 
-/// Per-function shadow-stack facts (FEAT-021 slice-1): the function's own frame
-/// and its whole-subtree worst case (this frame plus the deepest reachable
-/// callee chain).
+/// The stack of one function: its own frame, and with everything it calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FunctionStack {
     pub func_index: u32,
@@ -401,19 +398,16 @@ pub struct FunctionStack {
     pub max_stack: StackBound,
 }
 
-/// Worst-case shadow-stack usage of the module (FEAT-021 slice-1). The
-/// AbsInt-StackAnalyzer analogue for the Wasm linear-memory shadow stack:
-/// `max_stack_bytes` is the deepest weighted path through the call graph,
-/// each function weighted by the frame its prologue subtracts from the
-/// `__stack_pointer` global. Host/WASI frames run on a separate stack and are
-/// out of scope (the bound is "guest shadow-stack only").
+/// Stack usage of the module in linear memory (FEAT-021). Versions 1.10.0 to
+/// 3.4.0 reported sizes here that could be too small, so every figure is
+/// `Unknown` until the analysis is redesigned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackUsage {
-    /// The identified `__stack_pointer` global, or `None` if the module has no
-    /// shadow stack (no mutable i32 global) or it could not be identified.
-    pub sp_global: Option<u32>,
+    /// One entry for every function the module defines.
     pub functions: Vec<FunctionStack>,
     pub max_stack_bytes: StackBound,
+    /// Why there are no figures.
+    pub reason: String,
 }
 
 /// Mirror of WIT `analysis-result`. Full analyzer output for one call.
@@ -425,8 +419,7 @@ pub struct AnalysisResult {
     pub function_summaries: Vec<FunctionSummary>,
     pub provenance: Option<ComponentProvenance>,
     pub taint_findings: Vec<TaintFinding>,
-    /// FEAT-021 slice-1: worst-case shadow-stack bound. Core-only (not yet in
-    /// the WIT mirror — slice-2 surfaces it); the component wrapper ignores it.
+    /// FEAT-021: stack usage. No figures in this version, see [`StackUsage`].
     pub stack_usage: StackUsage,
     /// FEAT-022 slice-1: absolute indices of functions reachable (via direct +
     /// over-approximated `call_indirect` edges) from an exported or start
@@ -441,16 +434,6 @@ pub struct AnalysisResult {
     /// consumer (synth's footprint report, scry-viz) show `$compute_stack` in
     /// place of `func 42`. Library-only addition (not in the WIT mirror).
     pub function_meta: Vec<FunctionMeta>,
-    /// FEAT-034: fusion premises scry determined for ITSELF by inspecting the
-    /// module (verify-not-trust) — `bounded_memory` = no `memory.grow` anywhere
-    /// (linear memory is fixed), `closed_world` = no functional imports
-    /// (the host can still call exports and change exported state). These are scry's OWN sound facts,
-    /// independent of any meld-provided premise in `provenance.premises`; a
-    /// consumer can rely on them because scry proved them. When a meld v3
-    /// premise contradicts scry's verification (e.g. claims bounded_memory on a
-    /// module containing `memory.grow`), scry emits a diagnostic and keeps its
-    /// own (conservative) determination here.
-    pub verified_premises: FusionPremises,
     /// FEAT-037 (DD-017): known-bits / congruence facts for locals, produced by
     /// an additive straight-line-sound pass over each function body using the
     /// known-bits × interval-guarded congruence reduced product
@@ -484,26 +467,22 @@ pub struct AnalysisResult {
     /// FEAT-044 (REQ-014, AC-014): proven strict-less-than relations between a
     /// local and another local / a constant, recorded by an additive
     /// guard-detection pass using the Pentagons domain ([`scry_pentagon`]).
-    /// Each entry is a guard `x < y` (or `x < c`) that scry proved holds inside
-    /// the then-region of an `if` — the cheap relational fact out-of-bounds
-    /// trap detection (FEAT-046) consumes as `index < length`. Sorted by
+    /// Each entry is a guard `x < y` (or `x < c`) that scry proved holds at the
+    /// start of the then-region of an `if` — the cheap relational fact `index < length`.
+    /// No trap verdict uses it yet. Sorted by
     /// `(func_index, pc)`. Library-only (not in the WIT mirror or the frozen v1
     /// JSON contract), like [`AnalysisResult::bit_facts`].
     pub pentagon_facts: Vec<PentagonFact>,
-    /// FEAT-045 (REQ-014, MF-006): division/remainder trap classifications —
-    /// scry's first runtime-error verdict. Every `i32/i64.div_s/div_u/rem_s/
-    /// rem_u` the interval interpreter reaches gets a `DivByZero` verdict (and
+    /// FEAT-045 (REQ-014, MF-006): verdicts on divisions, remainders, loads and
+    /// stores (`OutOfBounds`). All other operators that can trap get none, for example
+    /// `unreachable`, `call_indirect`, float-to-integer conversions, and bulk
+    /// memory, table and atomic operators.
+    /// Every `i32/i64.div_s/div_u/rem_s/rem_u` gets a `DivByZero` verdict (and
     /// every `div_s` additionally a `SignedOverflow` verdict); `ProvenSafe` is
     /// emitted only when the divisor (resp. dividend) interval excludes the
-    /// trapping value, else `PotentialTrap`. No reached div/rem is silently
-    /// dropped. Sorted by `(func_index, pc, kind)`. Library-only (not in the
-    /// WIT mirror or the frozen v1 JSON contract), like [`Self::bit_facts`].
+    /// trapping value, else `PotentialTrap`. Sorted by `(func_index, pc, kind)`. Not in the frozen
+    /// v1 JSON contract.
     pub trap_checks: Vec<TrapCheck>,
-    /// FEAT-098 (AC#4 instrument): every `z := x ± y` / `z := x + c` site the
-    /// FEAT-057 polyhedra wrap gate reached, with its outcome on the converged
-    /// visit — see [`WrapGateSite`]. Sorted by `(func_index, pc)`. Library-only
-    /// (not in the WIT mirror or the frozen v1 JSON contract).
-    pub wrap_gate_sites: Vec<WrapGateSite>,
     /// FEAT-047 (REQ-015, AC-022): sound float-interval facts for f32/f64
     /// locals, produced by an additive straight-line pass over each function
     /// body using the IEEE-754 float-interval domain ([`scry_float`]). Each
@@ -514,48 +493,38 @@ pub struct AnalysisResult {
     /// the frozen v1 JSON contract), like [`Self::bit_facts`]. Only non-⊤ facts
     /// are emitted.
     pub float_facts: Vec<FloatFact>,
-    /// FEAT-049 (REQ-003, MF-007): Component-Model handle-lifetime faults
-    /// (use-after-drop / double-drop) found by the affine handle-state pass over
-    /// the canonical-ABI `[resource-drop]` / `[method]` call sites. Sound
-    /// definite faults only (no false report on correctly owned/borrowed
-    /// handles). Sorted by `(func_index, pc)`. Library-only (not in the WIT
+    /// FEAT-049 (REQ-003, MF-007): Component-Model handles used after a drop
+    /// (possible use-after-drop / double-drop) found by the handle-state pass
+    /// over the canonical-ABI `[resource-drop]` / `[method]` call sites. Hints,
+    /// not faults, see [`HandleFinding`]; an empty list proves nothing. Sorted by `(func_index, pc)`. Library-only (not in the WIT
     /// mirror or the frozen v1 JSON contract), like [`Self::bit_facts`].
     pub handle_findings: Vec<HandleFinding>,
     /// FEAT-059 (REQ-018): ranked, actionable remediation guidance synthesised
     /// from the sound findings above — turning "what scry found" into "what to
     /// do about it", for a human or an AI agent. Each carries an actionability
-    /// class (fault / unproven / precision-gap / leverageable), a suggested
+    /// class (unproven / precision-gap / leverageable), a suggested
     /// action, and a verification oracle. Sorted by `(class rank, func_index,
     /// pc)`. Library-only (not in the WIT mirror or the frozen v1 JSON
     /// contract), like [`Self::bit_facts`].
     pub advisories: Vec<Advisory>,
     /// FEAT-065 (REQ-021): per-function identity records — the same two-tier
     /// identity `stamp_obligation_ids` derives (DD-020/FEAT-077/FEAT-087),
-    /// surfaced per FUNCTION so [`verify_against`] can (a) pair functions
-    /// across two runs and (b) tell whether a function's body changed between
-    /// them via [`FuncIdentity::body_shape_hash`] (the AC-mandated
-    /// discriminator between `still-open-untouched` and
-    /// `still-open-after-edit`). One entry per DEFINED function, sorted by
+    /// surfaced per FUNCTION. One entry per DEFINED function, sorted by
     /// `func_index`. Library-only (not in the WIT mirror or the frozen v1 JSON
     /// contract), like [`Self::bit_facts`].
     pub func_identities: Vec<FuncIdentity>,
 }
 
-/// FEAT-065 (REQ-021): the identity record of one defined function, as used by
-/// [`verify_against`]. `ident` / `id_build_local` / `ident_survives_own_edit`
+/// FEAT-065: the identity record of one defined function. Two functions can
+/// have the same `ident`. `ident` / `id_build_local` / `ident_survives_own_edit`
 /// are exactly the values `stamp_obligation_ids` folds into every advisory in
 /// the function (single source of truth — both come out of the same tier
 /// decision); `body_shape_hash` is ALWAYS the operator-shape hash of the body,
 /// regardless of which identity tier won.
 ///
-/// GRANULARITY (honest scope): `body_shape_hash` hashes operator NAMES, not
-/// immediates (it is the hash the unnamed-identity tier already used). An edit
-/// that changes only immediates — `i32.const 0` → `i32.const 7` — therefore
-/// reads as "body unchanged". That granularity is what makes `discharged`
-/// sound: a shape-preserving edit cannot delete or insert an operator, so the
-/// k-th same-kind operator in a region is still the k-th — site correspondence
-/// is EXACT. The flip side: `still-open-untouched` means "no operator was
-/// added, removed or reordered", not "no byte changed".
+/// `body_shape_hash` hashes operator NAMES, not immediates. An edit that changes
+/// only a constant leaves it as it was, and the program can still behave
+/// differently.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncIdentity {
     /// Absolute function index in THIS run (positional; not stable across runs).
@@ -642,8 +611,9 @@ pub struct PentagonFact {
     pub lhs_local: u32,
     /// The right-hand side of the strict relation.
     pub bound: PentagonBound,
-    /// `true` when the guard was an unsigned comparison (`lt_u`) — then both
-    /// operands are also known `≥ 0`, the form bounds-checking wants.
+    /// `true` when the guard was an unsigned comparison (`lt_u`). The relation
+    /// then holds between the unsigned readings of both sides, and says nothing
+    /// about the signed ones.
     pub unsigned: bool,
 }
 
@@ -658,9 +628,9 @@ pub enum PentagonBound {
 
 /// FEAT-047 (REQ-015, AC-022): a sound float-interval fact about one local at
 /// one program point, from the additive straight-line float pass over
-/// [`scry_float`]. The local's concrete f32/f64 value at this pc is always in
-/// the concretization of these bounds. Bounds are stored as IEEE bit patterns
-/// (so the struct is `Eq` and the JSON stays exact); use [`Self::lo`] /
+/// [`scry_float`]. The bounds are about numbers: the sign of a zero is not
+/// tracked, so `-0` can stand where the value is `+0`. They are stored as IEEE
+/// bit patterns (so the struct is `Eq`); use [`Self::lo`] /
 /// [`Self::hi`] for the `f64` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FloatFact {
@@ -691,40 +661,42 @@ impl FloatFact {
     }
 }
 
-/// FEAT-049 (REQ-003, MF-007): a Component-Model handle-lifetime fault found by
-/// the affine handle-state pass over [`scry_handle`] — a resource handle used or
-/// dropped after it was already dropped. Sound (a DEFINITE fault): reported only
-/// on a straight-line path where the handle is provably `Dropped` at the site.
+/// FEAT-049 (REQ-003, MF-007): a possible Component-Model handle-lifetime fault,
+/// from the affine handle-state pass over [`scry_handle`] — a local
+/// passed to a `[resource-drop]` import, and in the same straight-line code passed
+/// to a resource import again without a new value. It is a fault only if the code
+/// runs and the number still stands for the dropped handle: the host may have given
+/// it to a new one, and the last argument of a method may be a plain integer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandleFinding {
     /// Absolute function index.
     pub func_index: u32,
-    /// Operator index (pc) of the offending `call` (drop/use of a dropped handle).
+    /// Operator index (pc) of the second `call`.
     pub pc: u32,
-    /// The local holding the handle.
+    /// The local that is passed twice.
     pub local_index: u32,
     /// The `module.field` name of the canonical-ABI import involved.
     pub via: String,
-    /// Which fault.
+    /// What the second call does.
     pub kind: HandleFindingKind,
 }
 
 /// FEAT-049: the category of a [`HandleFinding`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleFindingKind {
-    /// A resource method / representation call on an already-dropped handle.
+    /// A resource method / representation call after a drop.
     UseAfterDrop,
-    /// A second `resource.drop` on an already-dropped handle.
+    /// A second `resource.drop`.
     DoubleDrop,
 }
 
 /// FEAT-059 (REQ-018): one piece of actionable remediation guidance synthesised
-/// from scry's sound findings — "here is what to do about it", for a human or an
-/// AI agent. The [`AdvisoryClass`] is load-bearing: it separates a proven bug
-/// from a merely-unproven obligation from an analyzer blind spot, so guidance
-/// from a SOUND tool never overclaims a fix. Each advisory names a
+/// from scry's findings — "here is what to do about it", for a human or an
+/// AI agent. The [`AdvisoryClass`] is load-bearing: it separates an
+/// unproven obligation from a place where scry itself gave up. scry never reports
+/// a certain bug. Each advisory names a
 /// [`Self::verification`] oracle — what re-running scry should show once the fix
-/// lands — closing an AI agent's edit→verify loop against a sound checker.
+/// lands — so that an AI agent can check its edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Advisory {
     /// Absolute function index the advisory concerns.
@@ -733,8 +705,8 @@ pub struct Advisory {
     pub pc: u32,
     /// Actionability class (governs ranking and how to read the advice).
     pub class: AdvisoryClass,
-    /// Short machine-stable category code (e.g. `use-after-drop`,
-    /// `div-by-zero`, `unsupported-op`, `unbounded-stack`).
+    /// Short machine-stable category code (e.g.
+    /// `possible-use-after-drop`, `div-by-zero`, `unsupported-op`).
     pub code: String,
     /// Human rationale: what the analysis found and why it matters.
     pub detail: String,
@@ -747,26 +719,19 @@ pub struct Advisory {
     /// state. `None` for other classes. A ready seed for a repro / regression
     /// test; see [`Counterexample`] for the reachability caveat.
     pub counterexample: Option<Counterexample>,
-    /// FEAT-064 (REQ-020, DD-020): a STABLE, content-addressed identity for this
-    /// site — invariant under instruction insertion elsewhere in the module and
-    /// elsewhere in the same function, unlike `(func_index, pc)` which renumbers
-    /// on any edit. It is what a fix-verify loop keys on: without it a consumer
-    /// comparing two runs cannot distinguish DISCHARGED from MOVED.
+    /// FEAT-064: names this site within ONE analysis. **Don't compare ids of two
+    /// builds:** the id counts the operators of the same kind before the site, so
+    /// after an insertion the same id can name another operator. An unguarded
+    /// division then looks fixed although it still traps.
     ///
     /// Empty when no identity could be derived. Opaque by construction — the
     /// layout is not a contract; do not parse it.
     pub obligation_id: String,
-    /// FEAT-072 (DD-021): identity of the SITE, excluding the advisory code —
-    /// so it is STABLE when an obligation changes state. A `div-by-zero`
-    /// becoming `proven-safe` changes `obligation_id` but NOT this, which is
-    /// what lets a delta view report "this site changed state" instead of
-    /// "one identity vanished and an unrelated one appeared".
+    /// FEAT-072 (DD-021): identity of the SITE, excluding the advisory code.
     ///
-    /// Derived here as DATA. It is deliberately NOT paired with an adjudicator
-    /// in this release: matching on this key alone was refuted in review
-    /// (scry#122), because a positional ordinal can be inherited by a
-    /// surviving sibling. Consumers may group and diff by it; nothing in this
-    /// release may conclude "discharged" from it.
+    /// The same key in two builds does not prove the same
+    /// site: a surviving sibling can inherit an ordinal, and two functions can
+    /// share a name (scry#122). scry draws no conclusion from it.
     pub site_key: String,
     /// FEAT-072 (DD-021): the ORDINAL DOMAIN this site's ordinal is counted
     /// within (function + region path + operator kind), WITHOUT the ordinal.
@@ -789,15 +754,16 @@ pub struct Advisory {
     /// without merging distinct monomorphizations onto one identity, so the
     /// raw name — which churns with crate metadata — is kept, and this flag
     /// says so INSTEAD of letting a consumer diff the id across builds and
-    /// read the churn as discharged/new obligations.
+    /// read the churn as discharged/new obligations. FALSE does not mean that
+    /// comparing is safe, see [`Advisory::obligation_id`].
     ///
     /// FALSE for every other identity tier (unique stripped name, a name with
     /// no disambiguator, export names, the body-shape hash, module-scoped
     /// advisories): those behave exactly as before this flag existed.
     pub id_build_local: bool,
     /// FEAT-087 (scry#122 item 2): TRUE when this advisory's identity keys
-    /// survive an edit to the function's OWN body — the property an
-    /// adjudicator needs, and a DIFFERENT question from [`Advisory::id_build_local`].
+    /// survive an edit to the function's OWN body — a
+    /// DIFFERENT question from [`Advisory::id_build_local`].
     ///
     /// The two bits are INDEPENDENT, not a ranking:
     ///
@@ -810,15 +776,15 @@ pub struct Advisory {
     ///
     /// FALSE only for the body-shape-hash tier, whose ident is by construction
     /// a hash of the very bytes an edit changes. That tier is NOT build-local —
-    /// the hash is deterministic, so it IS comparable across builds — which is
+    /// the hash is deterministic — which is
     /// exactly why one bit could not express both facts. Measured on a stripped
     /// build of scry's own binary, that tier is 766 of 766 obligation-carrying
     /// functions and all 10,520 obligations; stripping is standard in release
     /// builds.
     ///
-    /// CONSUMER RULE: treat a missing key in a later build as evidence the site
-    /// is gone ONLY when `!id_build_local && ident_survives_own_edit`. Otherwise
-    /// the honest verdict is `uncertain` — never `discharged` (REQ-021).
+    /// CONSUMER RULE: a key that is missing in a later build does not prove that
+    /// the site is gone or fixed, whatever these two bits say. Renaming the
+    /// function is enough to change it.
     pub ident_survives_own_edit: bool,
 }
 
@@ -850,20 +816,17 @@ pub struct CxAssign {
 
 /// FEAT-059 (REQ-018): the actionability class of an [`Advisory`]. Ranked
 /// (lower discriminant = higher priority). The split is the honesty guarantee:
-/// a POTENTIAL-TRAP is an `UnprovenObligation` ("prove/guard it"), never a
-/// `DefiniteFault` ("it's a bug").
+/// nothing scry reports says that a fault happens on a real run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdvisoryClass {
-    /// A real bug scry PROVED (use-after-drop, double-drop). Fix it.
-    DefiniteFault,
-    /// A trap scry could not discharge (a POTENTIAL-TRAP). Prove / guard / bound
-    /// it — this is NOT a claim that it is a bug.
+    /// A trap scry could not discharge (a POTENTIAL-TRAP), or a resource handle
+    /// used after a drop. Prove / guard / bound it. This is NOT a claim that it
+    /// is a bug.
     UnprovenObligation,
     /// A site where scry lost precision (degraded to ⊤). Restructure for
     /// analyzability, or accept the limitation.
     PrecisionGap,
-    /// A property scry PROVED (PROVEN-SAFE / a proven bound). A defensive
-    /// runtime check here may be soundly relied on or elided.
+    /// scry's verdict is `ProvenSafe`. It repeats the verdict and adds nothing.
     LeverageableFact,
 }
 
@@ -871,18 +834,15 @@ impl AdvisoryClass {
     /// Ranking key (0 = highest priority).
     pub fn rank(self) -> u8 {
         match self {
-            AdvisoryClass::DefiniteFault => 0,
-            AdvisoryClass::UnprovenObligation => 1,
-            AdvisoryClass::PrecisionGap => 2,
-            AdvisoryClass::LeverageableFact => 3,
+            AdvisoryClass::UnprovenObligation => 0,
+            AdvisoryClass::PrecisionGap => 1,
+            AdvisoryClass::LeverageableFact => 2,
         }
     }
 
     /// FEAT-065 (REQ-021): is this class an OPEN obligation — something an
-    /// edit could aim to resolve (a proven fault, an unproven obligation, or a
-    /// precision gap) — as opposed to a proven fact
-    /// ([`Self::LeverageableFact`], which [`verify_against`] treats as the
-    /// PROVEN-SAFE state rather than as an obligation)?
+    /// edit could aim to resolve (an unproven obligation or a precision
+    /// gap) — as opposed to a proven fact ([`Self::LeverageableFact`])?
     pub fn is_open_obligation(self) -> bool {
         !matches!(self, AdvisoryClass::LeverageableFact)
     }
@@ -901,14 +861,14 @@ impl AdvisoryClass {
 /// this is a query surface rather than a filter over one vector.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
-    /// Advisory class (`DefiniteFault` / `UnprovenObligation` / ...).
+    /// Advisory class (`UnprovenObligation` / `PrecisionGap` / ...).
     pub class: Option<AdvisoryClass>,
     /// Advisory code, e.g. `div-by-zero`.
     pub code: Option<String>,
     /// Absolute function index.
     pub func_index: Option<u32>,
-    /// Operator name in wasm text format, e.g. `i32.load`. FEAT-092 made these
-    /// consistent; before it, 2,800 of 10,520 were Rust enum identifiers.
+    /// Operator as scry reports it, e.g. `i32.load`. A gap can carry a Rust name
+    /// (`I32TruncF32S`) or a phrase (`a second memory`) instead.
     pub op: Option<String>,
     /// Gap kind, joined from the gap record at the same site.
     pub gap_kind: Option<GapKind>,
@@ -916,7 +876,7 @@ pub struct Query {
 
 impl AnalysisResult {
     /// FEAT-067: the advisories matching EVERY constraint set on `q`, in result
-    /// order, each carrying its stable obligation identity (REQ-020).
+    /// order, each carrying its id (see [`Advisory::obligation_id`]).
     pub fn query(&self, q: &Query) -> Vec<&Advisory> {
         self.advisories
             .iter()
@@ -994,57 +954,6 @@ pub enum TrapVerdict {
     PotentialTrap,
 }
 
-/// FEAT-098 (AC#4 instrument): the producer shape of a `local.set`/`local.tee`
-/// that reached the FEAT-057 polyhedra wrap gate ([`Interp::poly_transfer`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WrapGateShape {
-    /// `z := x + y` — the 3-variable equality only polyhedra can express.
-    AddLocals,
-    /// `z := x − y`.
-    SubLocals,
-    /// `z := x + c`.
-    AddConst,
-}
-
-/// FEAT-098 (AC#4 instrument): what the wrap gate decided at one site, on
-/// the LAST fixpoint visit (the converged state — the same visit that emits
-/// the site's [`ProgramPoint`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WrapGateOutcome {
-    /// The interval domain proved the arithmetic cannot wrap, so the linear
-    /// equality was added.
-    Proven,
-    /// No-wrap was NOT provable (an operand interval was ⊤ or wide enough to
-    /// leave i32 range), so the assigned variable was only projected.
-    Unproven,
-    /// The assigned local aliases an operand (`x := x + y`): the gate needs
-    /// the operand's PRE-assignment interval, which the transfer no longer
-    /// has, so the site is projected without consulting the gate.
-    Aliased,
-}
-
-/// FEAT-098 (AC#4 instrument): one record per `local.set`/`local.tee` whose
-/// producer is one of the wrap-gated arithmetic shapes, with the gate's
-/// outcome on the converged visit. Exists so the FEAT-057 realization
-/// question — "of the `z := x + y` sites the transfer reaches, how many have
-/// a provable no-wrap?" — is re-derivable from `examples/poly_surface.rs`
-/// rather than quoted from a one-off instrumentation. Sorted by
-/// `(func_index, pc)`. Library-only (not in the WIT mirror or the frozen v1
-/// JSON contract), like [`AnalysisResult::bit_facts`]. Sites in a degraded
-/// function (or reached only after degradation) are absent: the transfer
-/// returns before classifying there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrapGateSite {
-    /// Absolute function index.
-    pub func_index: u32,
-    /// Operator index (pc) of the `local.set`/`local.tee`.
-    pub pc: u32,
-    /// The producer shape.
-    pub shape: WrapGateShape,
-    /// The gate's decision on the converged visit.
-    pub outcome: WrapGateOutcome,
-}
-
 /// FEAT-027: human-readable metadata for one function index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionMeta {
@@ -1065,8 +974,9 @@ pub struct FunctionMeta {
 /// partial bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnalyzeError {
-    /// Input bytes did not decode as a valid Wasm module.
-    InvalidModule(String),
+    /// scry cannot read the input: it is not a valid core module, or it uses a
+    /// proposal that this build does not read.
+    UnreadableModule(String),
     /// Configuration was inconsistent (e.g. widening-threshold = 0).
     InvalidConfig(String),
     /// Internal analyzer invariant broken — a scry bug, not an input bug.
@@ -1141,7 +1051,7 @@ const SCRY_VERSION: &str = env!("CARGO_PKG_VERSION");
 const INVARIANT_SCHEMA_URL: &str = "https://pulseengine.eu/scry-invariants/v1";
 
 /// Default Wasm linear-memory page size (64 KiB).
-const WASM_PAGE_SIZE: u64 = 65536;
+const WASM_PAGE_SIZE: u32 = 65536;
 
 /// Per-region metadata the analyzer tracks alongside the abstract
 /// state. v0.3 only records the byte-size upper bound of each
@@ -1157,7 +1067,15 @@ struct RegionMeta {
     /// allocated per module to cover all of declared linear
     /// memory; per-stack-frame regions land alongside FEAT-007.
     size_bytes: u64,
+    /// Whether stored values are remembered for later loads.
+    track_content: bool,
 }
+
+/// What is known about a memory other than memory 0: nothing.
+const UNKNOWN_REGION: RegionMeta = RegionMeta {
+    size_bytes: 0,
+    track_content: false,
+};
 
 /// The module's function table as parsed in the pre-pass (FEAT-006).
 /// v0.4 scope: a single `funcref` table (table index 0) populated by
@@ -1192,13 +1110,7 @@ struct FuncTable {
 }
 
 impl FuncTable {
-    /// An empty table (no table section, or a non-funcref / multiple
-    /// tables we don't model). `call_indirect` against this resolves
-    /// to the empty set — which is sound only because a module with
-    /// no funcref table cannot execute a `call_indirect` at all; if
-    /// one is present in the code despite no table, the resolver
-    /// over-approximates to the empty set and tags the edge sound
-    /// (there are no possible concrete targets).
+    /// No table at all: a valid module then has no `call_indirect`.
     fn empty() -> Self {
         Self {
             entries: Vec::new(),
@@ -1216,16 +1128,7 @@ impl FuncTable {
     /// Resolve the target set for an index interval `[lo, hi]`
     /// already clamped to `[0, len)`. Returns the deduplicated set
     /// of function indices reachable for any concrete index in the
-    /// (clamped) range. Slots that are `None` are skipped — but if
-    /// `contents_known` is false the caller has already widened the
-    /// range to the whole table, so skipping unknown slots there
-    /// still yields a sound cover of every *known* target (the
-    /// unknowns are genuinely unknown function references the v0.4
-    /// parser declined to follow; tagging the edge sound is honest
-    /// because the over-approximation is "any of the resolved
-    /// entries", and unresolved slots are documented as a precision
-    /// gap, never an under-approximation that drops a *known*
-    /// target).
+    /// (clamped) range. Only complete if `contents_known`.
     fn resolve_range(&self, lo: u64, hi: u64) -> Vec<u32> {
         let mut targets: Vec<u32> = Vec::new();
         // Only the materialised `entries` slots can hold a target;
@@ -1311,6 +1214,8 @@ struct ModuleCtx<'a> {
     /// Defined-function index → type index (parallel to the code
     /// section; does NOT include imports).
     function_type_indices: &'a [u32],
+    /// Imported-function index → type index (the low function indices).
+    import_type_indices: &'a [u32],
     /// Number of imported functions (they occupy the low function
     /// indices before the defined functions).
     import_func_count: u32,
@@ -1332,6 +1237,10 @@ struct ModuleCtx<'a> {
     /// and whether memory index 0 is 64-bit (2^48-page ceiling + i64 result).
     memory_count: u64,
     memory_is_64: bool,
+    /// Memory 0 does not use 64 KiB pages, so its page counts are not modelled.
+    memory_custom_page: bool,
+    /// Every target an indirect call can have when its index says nothing.
+    indirect_targets: &'a IndirectTargets,
     /// Collected defined-function bodies (FEAT-007), indexed by
     /// defined-function index (absolute index minus
     /// `import_func_count`).
@@ -1367,20 +1276,16 @@ impl<'a> ModuleCtx<'a> {
 
 impl ModuleCtx<'_> {
     /// Look up the `(params, results)` signature for an absolute
-    /// function index (imports + defined). Imports have no body in
-    /// this module; their signature is unknown to v0.4 (we did not
-    /// record import type indices), so an import resolves to an
-    /// empty signature (modelled as zero params / zero results — the
-    /// pessimistic stack effect then leaves the operand stack
-    /// unchanged, which is still sound because we additionally scrub
-    /// nothing and push nothing we can't justify; see the call
-    /// handler for the full treatment).
+    /// function index (imports + defined). An import has no body here but
+    /// its type is declared, and a call to it moves the operand stack like
+    /// any other call.
     fn signature_of_func(&self, abs_func_idx: u32) -> Option<&FuncSig> {
-        if abs_func_idx < self.import_func_count {
-            return None;
-        }
-        let defined = (abs_func_idx - self.import_func_count) as usize;
-        let type_idx = *self.function_type_indices.get(defined)?;
+        let type_idx = if abs_func_idx < self.import_func_count {
+            *self.import_type_indices.get(abs_func_idx as usize)?
+        } else {
+            let defined = (abs_func_idx - self.import_func_count) as usize;
+            *self.function_type_indices.get(defined)?
+        };
         self.func_types.get(type_idx as usize)
     }
 
@@ -1441,11 +1346,6 @@ struct FuncCtx {
     /// this function's walk, drained by the caller in the authoritative pass
     /// (same as `gaps`). One entry per applicable trap condition per div/rem.
     trap_checks: Vec<TrapCheck>,
-    /// FEAT-098 (AC#4 instrument): per-pc outcome of the polyhedra wrap gate,
-    /// overwritten on every visit so the surviving entry is the converged
-    /// (last-visit) decision. Drained by the caller into
-    /// [`AnalysisResult::wrap_gate_sites`].
-    wrap_gate: BTreeMap<u32, (WrapGateShape, WrapGateOutcome)>,
     /// FEAT-089: locals known NON-ZERO on the current path — the narrow
     /// predicate fact an interval cannot hold (`!= 0` is a hole in the middle
     /// of a range). Established ONLY on the fall-through edge of a
@@ -1492,7 +1392,6 @@ impl FuncCtx {
             degraded: false,
             gaps: Vec::new(),
             trap_checks: Vec::new(),
-            wrap_gate: BTreeMap::new(),
             nonzero_locals: BTreeSet::new(),
         }
     }
@@ -1511,7 +1410,7 @@ impl FuncCtx {
             self.gaps.push(gap);
         }
         for slot in self.locals.iter_mut() {
-            *slot = AbstractValue::I32Interval(domain::top());
+            *slot = forgotten(slot);
         }
         self.operand_stack.clear();
         self.octagon = scry_octagon::top(self.locals.len() as u32);
@@ -1523,6 +1422,17 @@ impl FuncCtx {
         // FEAT-089: predicate facts degrade with everything else.
         self.nonzero_locals.clear();
         self.degraded = true;
+    }
+}
+
+/// Any value of the same type.
+fn forgotten(v: &AbstractValue) -> AbstractValue {
+    match v {
+        AbstractValue::I32Interval(_) | AbstractValue::RegionPointer(_) => {
+            AbstractValue::I32Interval(domain::top())
+        }
+        AbstractValue::I64Interval(_) => AbstractValue::I64Interval(domain::top()),
+        AbstractValue::Unknown => AbstractValue::Unknown,
     }
 }
 
@@ -1647,7 +1557,7 @@ pub fn analyze(
     config: AnalysisConfig,
 ) -> Result<AnalysisResult, AnalyzeError> {
     if module_bytes.is_empty() {
-        return Err(AnalyzeError::InvalidModule(
+        return Err(AnalyzeError::UnreadableModule(
             "module bytes are empty".to_string(),
         ));
     }
@@ -1655,7 +1565,7 @@ pub fn analyze(
     // used to "succeed" with 0 functions, and `scry-viz check` printed OK over
     // nothing (relay falcon-flight-v1.142.wasm, 2026-11-22). Refuse it instead.
     if Parser::is_component(&module_bytes) {
-        return Err(AnalyzeError::InvalidModule(
+        return Err(AnalyzeError::UnreadableModule(
             "input is a WebAssembly component, not a core module; scry analyses core \
              modules, so fuse the component first (for example with `meld fuse`)"
                 .to_string(),
@@ -1685,10 +1595,7 @@ pub fn analyze(
                 severity: DiagnosticSeverity::Info,
                 func_index: 0,
                 pc: 0,
-                message: format!(
-                    "scry {} — wasm-lattice cross-component import alive",
-                    SCRY_VERSION,
-                ),
+                message: format!("scry {SCRY_VERSION}"),
             });
         }
     } else {
@@ -1725,6 +1632,8 @@ pub fn analyze(
         Vec::new();
     let mut function_type_indices: Vec<u32> = Vec::new();
     let mut import_func_count: u32 = 0;
+    // Type index of each imported function, in import order.
+    let mut import_type_indices: Vec<u32> = Vec::new();
     // Default-bound for the v0.3 region domain: when the module
     // has no memory section we leave this at 0 — any memory op
     // will then fall back per `region-in-bounds` returning
@@ -1740,6 +1649,10 @@ pub fn analyze(
     // (when declared) caps the size interval otherwise.
     let mut memory_initial_pages: u64 = 0;
     let mut memory_max_pages: Option<u64> = None;
+    // The module declares struct or array types.
+    let mut has_gc_types = false;
+    // Memory 0 does not use 64 KiB pages.
+    let mut memory_custom_page = false;
     // FEAT-038 soundness (clean-room): the constant-`memory.size` collapse is
     // valid ONLY for a module-PRIVATE memory — not imported (host supplies and
     // may grow it), not exported (host can grow it via the API), not shared
@@ -1756,10 +1669,8 @@ pub fn analyze(
     let mut memory_count: u64 = 0;
     let mut memory_is_64: bool = false;
 
-    // ── FEAT-021 shadow-stack state ──────────────────────────────
-    // Indices of mutable i32 globals — the candidates for the C-style
-    // `__stack_pointer` the shadow-stack analysis weighs frames against.
-    let mut mutable_i32_globals: Vec<u32> = Vec::new();
+    // Imported globals occupy the low global indices.
+    let mut import_global_count: u32 = 0;
 
     // ── FEAT-022 reachability roots ──────────────────────────────
     // Exported functions + the optional start function are the entry
@@ -1839,13 +1750,13 @@ pub fn analyze(
 
     for payload in Parser::new(0).parse_all(&module_bytes) {
         let payload = payload.map_err(|e| {
-            AnalyzeError::InvalidModule(format!("wasm parse failed (pre-pass): {e}"))
+            AnalyzeError::UnreadableModule(format!("wasm parse failed (pre-pass): {e}"))
         })?;
         match payload {
             Payload::TypeSection(reader) => {
                 for rec_group in reader {
                     let rec_group = rec_group
-                        .map_err(|e| AnalyzeError::InvalidModule(format!("type section: {e}")))?;
+                        .map_err(|e| AnalyzeError::UnreadableModule(format!("type section: {e}")))?;
                     for subtype in rec_group.into_types() {
                         if let wasmparser::CompositeInnerType::Func(ft) =
                             &subtype.composite_type.inner
@@ -1854,6 +1765,7 @@ pub fn analyze(
                             let results: Vec<_> = ft.results().to_vec();
                             func_param_counts.push((params, results));
                         } else {
+                            has_gc_types = true;
                             // Non-func composite (struct/array) —
                             // pad so type-index arithmetic stays
                             // aligned.
@@ -1865,12 +1777,18 @@ pub fn analyze(
             Payload::ImportSection(reader) => {
                 for imp in reader.into_imports() {
                     let imp = imp
-                        .map_err(|e| AnalyzeError::InvalidModule(format!("import section: {e}")))?;
-                    if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
+                        .map_err(|e| AnalyzeError::UnreadableModule(format!("import section: {e}")))?;
+                    if let wasmparser::TypeRef::Func(type_idx)
+                    | wasmparser::TypeRef::FuncExact(type_idx) = imp.ty
+                    {
                         import_func_count = import_func_count.saturating_add(1);
+                        import_type_indices.push(type_idx);
                         // FEAT-027: imported funcs occupy the low indices in
                         // import order; record "module.field" as a fallback name.
                         import_func_meta.push(alloc::format!("{}.{}", imp.module, imp.name));
+                    }
+                    if let wasmparser::TypeRef::Global(_) = imp.ty {
+                        import_global_count = import_global_count.saturating_add(1);
                     }
                     // FEAT-036 soundness: an imported table is host-controlled —
                     // the host can dispatch through it with arbitrary arguments.
@@ -1895,6 +1813,8 @@ pub fn analyze(
                             memory_max_pages = memty.maximum;
                             memory_is_shared |= memty.shared;
                             memory_is_64 = memty.memory64;
+                            memory_custom_page = memty.page_size() != WASM_PAGE_SIZE;
+                            memory_min_bytes = memty.initial.saturating_mul(memty.page_size().into());
                         }
                         memory_count += 1;
                     }
@@ -1903,7 +1823,7 @@ pub fn analyze(
             Payload::FunctionSection(reader) => {
                 for ty in reader {
                     let ty = ty.map_err(|e| {
-                        AnalyzeError::InvalidModule(format!("function section: {e}"))
+                        AnalyzeError::UnreadableModule(format!("function section: {e}"))
                     })?;
                     function_type_indices.push(ty);
                 }
@@ -1912,7 +1832,7 @@ pub fn analyze(
                 // FEAT-022: exported FUNCTIONS are reachability roots.
                 for entry in reader {
                     let ex = entry.map_err(|e| {
-                        AnalyzeError::InvalidModule(format!("export section: {e}"))
+                        AnalyzeError::UnreadableModule(format!("export section: {e}"))
                     })?;
                     if matches!(ex.kind, wasmparser::ExternalKind::Func) {
                         exported_funcs.push(ex.index);
@@ -1938,21 +1858,9 @@ pub fn analyze(
                 start_func = Some(func);
             }
             Payload::MemorySection(reader) => {
-                // v0.3 region domain (FEAT-005): the first
-                // declared memory's minimum-pages count
-                // becomes the lower bound on the single
-                // "default" region's size. Multi-memory
-                // (post-MVP) is not yet supported — we use
-                // the first entry only.
-                let mut first_defined = true;
                 for entry in reader {
                     let mem = entry
-                        .map_err(|e| AnalyzeError::InvalidModule(format!("memory section: {e}")))?;
-                    // The first DEFINED memory anchors the v0.3 region floor.
-                    if first_defined {
-                        memory_min_bytes = mem.initial.saturating_mul(WASM_PAGE_SIZE);
-                        first_defined = false;
-                    }
+                        .map_err(|e| AnalyzeError::UnreadableModule(format!("memory section: {e}")))?;
                     // FEAT-038: capture memory INDEX 0's limits. Imports precede
                     // defined memories in the index space, so a defined memory is
                     // index 0 only when no memory was imported (memory_count == 0).
@@ -1961,26 +1869,20 @@ pub fn analyze(
                         memory_max_pages = mem.maximum;
                         memory_is_shared |= mem.shared;
                         memory_is_64 = mem.memory64;
+                        memory_custom_page = mem.page_size() != WASM_PAGE_SIZE;
+                        memory_min_bytes = mem.initial.saturating_mul(mem.page_size().into());
                     }
                     memory_count += 1;
                 }
             }
             Payload::GlobalSection(reader) => {
-                // FEAT-021: record which globals are MUTABLE i32 — the
-                // candidates for the linear-memory shadow-stack pointer
-                // (Rust/LLVM's `__stack_pointer`, conventionally global 0).
-                // Their index here is the global index (no global imports are
-                // modelled — a sound limitation: an imported SP would leave
-                // `mutable_i32_globals` not naming it, and frame detection
-                // would then report Unknown rather than mis-count).
-                let mut gidx: u32 = 0;
+                // FEAT-021: the mutable integer globals are the candidates for a
+                // linear-memory stack pointer (LLVM's `__stack_pointer`).
+                let mut gidx: u32 = import_global_count;
                 for entry in reader {
                     let g = entry.map_err(|e| {
-                        AnalyzeError::InvalidModule(format!("global section: {e}"))
+                        AnalyzeError::UnreadableModule(format!("global section: {e}"))
                     })?;
-                    if g.ty.mutable && matches!(g.ty.content_type, wasmparser::ValType::I32) {
-                        mutable_i32_globals.push(gidx);
-                    }
                     // FEAT-036 soundness: a `ref.func` in the init expr takes a
                     // defined function's address (the global can be exported /
                     // read by the host) — outside any function body.
@@ -2001,10 +1903,19 @@ pub fn analyze(
                 let mut first = true;
                 for entry in reader {
                     let table = entry
-                        .map_err(|e| AnalyzeError::InvalidModule(format!("table section: {e}")))?;
+                        .map_err(|e| AnalyzeError::UnreadableModule(format!("table section: {e}")))?;
                     // FEAT-036 soundness: any declared table (any element type)
                     // is a potential funcref container / indirect-dispatch root.
                     module_has_table = true;
+                    // An initializer fills every slot no element segment sets,
+                    // and takes the address of the function it names.
+                    if let wasmparser::TableInit::Expr(init) = &table.init {
+                        table_contents_unknown = true;
+                        if const_expr_takes_func_ref(init) {
+                            func_ref_taken_in_const = true;
+                        }
+                        const_expr_ref_func_targets(init, &mut address_taken_funcs);
+                    }
                     if first {
                         table_section_seen = true;
                         // `initial` / `maximum` are `u64` in the
@@ -2029,7 +1940,7 @@ pub fn analyze(
                 // over-approximation.
                 for entry in reader {
                     let element = entry.map_err(|e| {
-                        AnalyzeError::InvalidModule(format!("element section: {e}"))
+                        AnalyzeError::UnreadableModule(format!("element section: {e}"))
                     })?;
                     // FEAT-036 soundness: any element segment that names defined
                     // functions takes their addresses. Active segments imply a
@@ -2075,7 +1986,7 @@ pub fn analyze(
                                     let mut indices: Vec<u32> = Vec::new();
                                     for f in funcs.clone() {
                                         let f = f.map_err(|e| {
-                                            AnalyzeError::InvalidModule(format!(
+                                            AnalyzeError::UnreadableModule(format!(
                                                 "element function index: {e}"
                                             ))
                                         })?;
@@ -2157,6 +2068,9 @@ pub fn analyze(
     // base+offset pattern (fixture-03).
     let default_region_meta = RegionMeta {
         size_bytes: memory_min_bytes,
+        // Another thread can write a shared memory between any two
+        // instructions, and two memories can be the same one if imported.
+        track_content: memory_count == 1 && !memory_is_shared && !memory_custom_page,
     };
 
     // ───────────────────────────────────────────────────────────
@@ -2171,9 +2085,14 @@ pub fn analyze(
     // `table_contents_unknown` is set, `contents_known` is
     // cleared so every `call_indirect` over-approximates to the
     // whole table.
-    let mut func_table = if !table_section_seen || !table0_is_funcref {
-        // No (funcref) table → no resolvable call_indirect target.
+    let mut func_table = if !module_has_table {
         FuncTable::empty()
+    } else if !table_section_seen || !table0_is_funcref {
+        // A table whose contents are not modelled.
+        FuncTable {
+            contents_known: false,
+            ..FuncTable::empty()
+        }
     } else {
         // The declared length used for index clamping / spans
         // decisions: the declared min, extended to the declared
@@ -2231,7 +2150,7 @@ pub fn analyze(
     let mut defined_func_idx: u32 = 0;
     for payload in Parser::new(0).parse_all(&module_bytes) {
         let payload = payload.map_err(|e| {
-            AnalyzeError::InvalidModule(format!("wasm parse failed (code pass): {e}"))
+            AnalyzeError::UnreadableModule(format!("wasm parse failed (code pass): {e}"))
         })?;
         if let Payload::CodeSectionEntry(body) = payload {
             let abs_index = import_func_count.saturating_add(defined_func_idx);
@@ -2246,11 +2165,11 @@ pub fn analyze(
 
             let mut declared_locals: Vec<wasmparser::ValType> = Vec::new();
             let locals_reader = body.get_locals_reader().map_err(|e| {
-                AnalyzeError::InvalidModule(format!("function {abs_index} locals: {e}"))
+                AnalyzeError::UnreadableModule(format!("function {abs_index} locals: {e}"))
             })?;
             for entry in locals_reader {
                 let (count, ty) = entry.map_err(|e| {
-                    AnalyzeError::InvalidModule(format!("function {abs_index} local entry: {e}"))
+                    AnalyzeError::UnreadableModule(format!("function {abs_index} local entry: {e}"))
                 })?;
                 for _ in 0..count {
                     declared_locals.push(ty);
@@ -2259,11 +2178,11 @@ pub fn analyze(
 
             let mut ops: Vec<Operator> = Vec::new();
             let ops_reader = body.get_operators_reader().map_err(|e| {
-                AnalyzeError::InvalidModule(format!("function {abs_index} ops: {e}"))
+                AnalyzeError::UnreadableModule(format!("function {abs_index} ops: {e}"))
             })?;
             for (i, op) in ops_reader.into_iter().enumerate() {
                 let op = op.map_err(|e| {
-                    AnalyzeError::InvalidModule(format!("function {abs_index} op {i}: {e}"))
+                    AnalyzeError::UnreadableModule(format!("function {abs_index} op {i}: {e}"))
                 })?;
                 ops.push(op);
             }
@@ -2285,12 +2204,11 @@ pub fn analyze(
     // module-global state. If ANY defined function can write table 0
     // (`table.set` / `table.fill` / `table.grow` on it, or it is the
     // destination of a `table.copy` / `table.init`), a slot resolved from
-    // the active segments may be overwritten at runtime with a deeper-framed
-    // callee — so the resolved `call_indirect` target (and its stack frame)
+    // the active segments may be overwritten at runtime with another
+    // callee — so the resolved `call_indirect` target
     // is no longer a sound enumeration. Clear `contents_known` so every
-    // downstream consumer (resolved stack weighting, interpret-time
-    // resolution, and the `compute_stack_usage` Unknown guard) falls back to
-    // the conservative whole-table over-approximation / Unknown.
+    // downstream consumer falls back to the conservative whole-table
+    // over-approximation.
     let table0_mutated = defined_funcs.iter().any(|f| {
         f.ops.iter().any(|op| match op {
             Operator::TableSet { table }
@@ -2323,13 +2241,35 @@ pub fn analyze(
     //       walk already terminates; the `top`-summary is the sound
     //       recursion-frontier result).
     // ───────────────────────────────────────────────────────────
-    let static_callees = build_static_call_graph(&defined_funcs, &func_table, import_func_count);
+    // FEAT-039: complete the address-taken set with `ref.func` operands in
+    // function BODIES (the const-position ones were collected during parsing).
+    for f in &defined_funcs {
+        for op in &f.ops {
+            if let Operator::RefFunc { function_index } = op {
+                address_taken_funcs.push(*function_index);
+            }
+        }
+    }
+    // The host can hand an exported function back as a reference.
+    let indirect_targets = IndirectTargets {
+        table0: func_table
+            .contents_known
+            .then(|| func_table.resolve_range(0, func_table.len())),
+        referenced: address_taken_funcs
+            .iter()
+            .chain(&exported_funcs)
+            .copied()
+            .collect::<BTreeSet<u32>>()
+            .into_iter()
+            .collect(),
+    };
+    let static_callees =
+        build_static_call_graph(&defined_funcs, &indirect_targets, import_func_count);
 
     // FEAT-038: scry's OWN bounded-memory determination — no `memory.grow` in
     // any defined function ⇒ linear memory is fixed at its declared initial
     // size (verify-not-trust; computed here, before the fixpoint, so the
-    // `memory.size` transfer can return the exact page count). Reused for
-    // `verified_premises` below.
+    // `memory.size` transfer can return the exact page count).
     let saw_memory_grow = defined_funcs.iter().any(|f| {
         f.ops
             .iter()
@@ -2370,6 +2310,7 @@ pub fn analyze(
             let phase1_ctx = ModuleCtx {
                 func_types: &func_param_counts,
                 function_type_indices: &function_type_indices,
+                import_type_indices: &import_type_indices,
                 import_func_count,
                 func_table: &func_table,
                 default_region: &default_region_meta,
@@ -2378,13 +2319,15 @@ pub fn analyze(
                 memory_max_pages,
                 memory_count,
                 memory_is_64,
+                memory_custom_page,
+                indirect_targets: &indirect_targets,
                 defined_funcs: &defined_funcs,
                 summaries: &summaries,
                 widening_threshold,
             };
             let func = &defined_funcs[defined];
             let init_locals = top_input_locals(func);
-            let result_state = run_function_body(
+            run_function_body(
                 func,
                 init_locals,
                 &phase1_ctx,
@@ -2395,9 +2338,7 @@ pub fn analyze(
                 /*depth=*/ 0,
                 /*emit_gaps=*/ None,
                 /*emit_trap_checks=*/ None,
-                /*emit_wrap_gate=*/ None,
-            )?;
-            extract_results(&defined_funcs[defined].results, &result_state)
+            )?
         };
         // Context-sensitive re-eval is enabled for small,
         // non-recursive functions only.
@@ -2421,6 +2362,7 @@ pub fn analyze(
     let module_ctx = ModuleCtx {
         func_types: &func_param_counts,
         function_type_indices: &function_type_indices,
+        import_type_indices: &import_type_indices,
         import_func_count,
         func_table: &func_table,
         default_region: &default_region_meta,
@@ -2429,6 +2371,8 @@ pub fn analyze(
         memory_max_pages,
         memory_count,
         memory_is_64,
+        memory_custom_page,
+        indirect_targets: &indirect_targets,
         defined_funcs: &defined_funcs,
         summaries: &summaries,
         widening_threshold,
@@ -2438,25 +2382,63 @@ pub fn analyze(
     let mut call_graph: Vec<CallEdge> = Vec::new();
     let mut gaps: Vec<Gap> = Vec::new();
     let mut trap_checks: Vec<TrapCheck> = Vec::new();
-    let mut wrap_gate_sites: Vec<WrapGateSite> = Vec::new();
     for func in &defined_funcs {
         let init_locals = top_input_locals(func);
+        let said_before = diagnostics.len();
+        let mut func_edges: Vec<CallEdge> = Vec::new();
+        let mut func_gaps: Vec<Gap> = Vec::new();
+        let mut func_checks: Vec<TrapCheck> = Vec::new();
         run_function_body(
             func,
             init_locals,
             &module_ctx,
             Some(&mut points),
             &mut diagnostics,
-            &mut call_graph,
+            &mut func_edges,
             config.emit_diagnostics,
             /*depth=*/ 0,
-            /*emit_gaps=*/ Some(&mut gaps),
-            /*emit_trap_checks=*/ Some(&mut trap_checks),
-            /*emit_wrap_gate=*/ Some(&mut wrap_gate_sites),
+            /*emit_gaps=*/ Some(&mut func_gaps),
+            /*emit_trap_checks=*/ Some(&mut func_checks),
         )?;
+        // A loop body is walked several times: say everything once.
+        let mut said: BTreeSet<(u32, String)> = BTreeSet::new();
+        let new = diagnostics.split_off(said_before);
+        diagnostics.extend(
+            new.into_iter()
+                .filter(|d| said.insert((d.pc, d.message.clone()))),
+        );
+        complete_function_sites(
+            func,
+            &func_gaps,
+            &mut func_checks,
+            &mut func_edges,
+            &indirect_targets,
+        );
+        // Said from the finished list, so that every marked call gets its reason.
+        if config.emit_diagnostics {
+            for e in &func_edges {
+                if e.soundness == SoundnessTag::UnsoundFallback {
+                    let why = why_targets_unknown(
+                        &func.ops[e.pc as usize],
+                        table0_host_writable,
+                        table0_mutated,
+                    );
+                    diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::UnsoundnessFallback,
+                        func_index: e.caller_func,
+                        pc: e.pc,
+                        message: format!("the list of targets can be incomplete: {why}"),
+                    });
+                }
+            }
+        }
+        call_graph.append(&mut func_edges);
+        gaps.append(&mut func_gaps);
+        trap_checks.append(&mut func_checks);
     }
-    gaps.sort_by_key(|g| (g.func_index, g.pc));
-    wrap_gate_sites.sort_by_key(|s| (s.func_index, s.pc));
+    gaps.sort_by_key(|g| (g.func_index, g.pc, g.kind as u8));
+    // A loop body is walked several times: one place is one gap.
+    gaps.dedup_by_key(|g| (g.func_index, g.pc, g.kind as u8));
     // FEAT-045 soundness: `classify_div_trap` runs on EVERY fixpoint pass, so a
     // div/rem in a loop body can collect a stale `ProvenSafe` from an early
     // (pre-widening) iterate alongside the `PotentialTrap` of the converged
@@ -2476,6 +2458,22 @@ pub fn analyze(
             false
         }
     });
+
+    // Nothing is called safe in a module with a construct the claims were not
+    // built for: what such a construct does to the rest is not known.
+    let out_of_scope = claim_blockers(
+        &defined_funcs,
+        memory_count,
+        memory_is_64,
+        memory_is_shared,
+        memory_custom_page,
+        has_gc_types,
+    );
+    if !out_of_scope.is_empty() {
+        for t in &mut trap_checks {
+            t.verdict = TrapVerdict::PotentialTrap;
+        }
+    }
 
     // ───────────────────────────────────────────────────────────
     // Assemble the per-function-summary output records (FEAT-007).
@@ -2526,6 +2524,43 @@ pub fn analyze(
     });
     let callers_fully_known = !module_has_table && !any_funcref_escape && !func_ref_taken_in_const;
 
+    // FEAT-036 soundness: "no indirect caller" is not enough. The interpreter
+    // does not walk every DIRECT call either: a havoc'd region (`if`, typed
+    // `block`), a tail call and everything after a degrade record no edge. So
+    // compare the recorded edges with the calls written in the bodies, and
+    // leave the callee's params at top when any of its call sites
+    //   * has no recorded edge (a call in dead code also lands here, which
+    //     costs precision only), or
+    //   * sits in a function that degraded. Its edges may come from a loop
+    //     pass BEFORE the degrade and hold narrower arguments than the
+    //     converged state. Write-set havoc is the one gap kind that leaves the
+    //     rest of the function analysed.
+    let recorded_direct_sites: BTreeSet<(u32, u32, u32)> = call_graph
+        .iter()
+        .filter(|e| !e.indirect && !e.arg_ranges.is_empty())
+        .flat_map(|e| e.resolved_targets.iter().map(|&t| (t, e.caller_func, e.pc)))
+        .collect();
+    let degraded_callers: BTreeSet<u32> = gaps
+        .iter()
+        .filter(|g| g.kind != GapKind::UnmodeledControlFlow)
+        .map(|g| g.func_index)
+        .collect();
+    let mut callees_with_unseen_args: BTreeSet<u32> = BTreeSet::new();
+    for caller in &defined_funcs {
+        for (pc, op) in caller.ops.iter().enumerate() {
+            if let Operator::Call { function_index } | Operator::ReturnCall { function_index } = op
+                && (degraded_callers.contains(&caller.abs_index)
+                    || !recorded_direct_sites.contains(&(
+                        *function_index,
+                        caller.abs_index,
+                        pc as u32,
+                    )))
+            {
+                callees_with_unseen_args.insert(*function_index);
+            }
+        }
+    }
+
     let mut function_summaries: Vec<FunctionSummary> = Vec::with_capacity(defined_funcs.len());
     for (defined, func) in defined_funcs.iter().enumerate() {
         if let Some(entry) = summaries.get(defined).and_then(|s| s.as_ref()) {
@@ -2534,6 +2569,7 @@ pub fn analyze(
             let top_params = || (0..n).map(|_| AbstractValue::Unknown).collect::<Vec<_>>();
             let param_ranges = if n == 0
                 || !callers_fully_known
+                || callees_with_unseen_args.contains(&abs)
                 || exported_funcs.contains(&abs)
                 || start_func == Some(abs)
             {
@@ -2585,8 +2621,8 @@ pub fn analyze(
                         func_index: func.abs_index,
                         pc: 0,
                         message: format!(
-                            "FEAT-002 projection: fused func {} originates from component {} \
-                                 function {}",
+                            "FEAT-002 projection: the provenance section says that fused func {} \
+                             comes from component {} function {} (not checked)",
                             func.abs_index, origin.component_id, origin.orig_func_index
                         ),
                     }),
@@ -2649,58 +2685,50 @@ pub fn analyze(
         points,
     };
 
-    // FEAT-021 slice-1: worst-case shadow-stack bound, reusing the FEAT-006/007
-    // call graph + Tarjan SCCs computed above for the summary pass.
-    // FEAT-043: weight the stack longest-path by the resolved call_indirect
-    // targets (not the whole table) for functions interpreted without a gap;
-    // recursion + topo stay on the conservative `static_callees`.
-    let stack_callees = resolved_stack_callees(
-        defined_funcs.len(),
-        &static_callees,
-        &call_graph,
-        &gaps,
-        import_func_count,
-    );
-    let stack_usage = compute_stack_usage(
-        &defined_funcs,
-        &stack_callees,
-        &sccs_reverse_topo_order(&sccs),
-        &recursive_flags,
-        resolve_sp_global(&mutable_i32_globals),
-        func_table.contents_known,
-    );
+    let stack_usage = StackUsage {
+        functions: defined_funcs
+            .iter()
+            .map(|f| FunctionStack {
+                func_index: f.abs_index,
+                frame: StackBound::Unknown,
+                max_stack: StackBound::Unknown,
+            })
+            .collect(),
+        max_stack_bytes: StackBound::Unknown,
+        reason: NO_STACK_FIGURES.to_string(),
+    };
+    for (func_index, pc, what) in out_of_scope {
+        if config.emit_diagnostics {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::UnsoundnessFallback,
+                func_index,
+                pc,
+                message: format!(
+                    "{what} is outside the set scry proves safety for — no access or division \
+                     in this module is reported as proven safe"
+                ),
+            });
+        }
+        if !gaps
+            .iter()
+            .any(|g| g.func_index == func_index && g.pc == pc)
+        {
+            gaps.push(Gap {
+                func_index,
+                pc,
+                op: what,
+                kind: GapKind::UnsupportedOp,
+            });
+        }
+    }
+    gaps.sort_by_key(|g| (g.func_index, g.pc));
     if config.emit_diagnostics {
-        let msg = match stack_usage.max_stack_bytes {
-            StackBound::Bytes(n) => {
-                alloc::format!("FEAT-021: worst-case shadow-stack bound = {n} bytes (sound)")
-            }
-            StackBound::Unbounded => {
-                "FEAT-021: shadow-stack usage UNBOUNDED (recursion — no finite bound \
-                 without a ranking function)"
-                    .to_string()
-            }
-            StackBound::Unknown => {
-                "FEAT-021: shadow-stack usage UNKNOWN (unrecognised frame / dynamic alloca / \
-                 unresolved call or ambiguous stack-pointer global)"
-                    .to_string()
-            }
-        };
         diagnostics.push(Diagnostic {
             severity: DiagnosticSeverity::Info,
             func_index: 0,
             pc: 0,
-            message: msg,
+            message: format!("FEAT-021: shadow-stack usage UNKNOWN: {NO_STACK_FIGURES}"),
         });
-    }
-
-    // FEAT-039: complete the address-taken set with `ref.func` operands in
-    // function BODIES (the const-position ones were collected during parsing).
-    for f in &defined_funcs {
-        for op in &f.ops {
-            if let Operator::RefFunc { function_index } = op {
-                address_taken_funcs.push(*function_index);
-            }
-        }
     }
 
     // FEAT-022 slice-1 + FEAT-039: reachability from the module's entry points
@@ -2713,6 +2741,7 @@ pub fn analyze(
     // seed is correct — the precision the premise licenses.
     let reachable_from_exports = compute_reachable_from_exports(
         &static_callees,
+        &call_graph,
         import_func_count,
         &exported_funcs,
         start_func,
@@ -2728,33 +2757,19 @@ pub fn analyze(
         &name_section,
     );
 
-    // FEAT-034: scry's OWN fusion premises (verify-not-trust). A syntactic
-    // scan — `memory.grow` anywhere ⇒ memory is not provably fixed; any
-    // functional import ⇒ scry cannot prove a closed world at the core level.
-    // These are sound because scry derived them, independent of meld's claim.
-    // `bounded_memory` (= `!saw_memory_grow`) is computed once before the
-    // fixpoint (FEAT-038, so `memory.size` can use it) and reused here.
-    let saw_memory_grow = !bounded_memory;
-    let verified_premises = FusionPremises {
-        bounded_memory,
-        closed_world: import_func_count == 0,
-    };
-    // Cross-check meld's asserted premise against scry's observation: a v3
-    // section claiming `bounded_memory` on a module that contains `memory.grow`
-    // is a producer↔consumer disagreement — flag it; scry keeps its own
-    // conservative determination (meld stays out of scry's TCB).
+    // FEAT-034: a meld section that claims `bounded_memory` for a module with
+    // `memory.grow` is wrong; say so. scry uses neither premise for its results.
     if config.emit_diagnostics
         && let Some(section) = &provenance_section
         && section.premises.bounded_memory
-        && saw_memory_grow
+        && !bounded_memory
     {
         diagnostics.push(Diagnostic {
             severity: DiagnosticSeverity::UnsoundnessFallback,
             func_index: 0,
             pc: 0,
             message: "FEAT-034: meld component-provenance asserts bounded_memory but the fused \
-                 module contains memory.grow — premise rejected; scry uses its own \
-                 (unbounded) determination"
+                 module contains memory.grow — premise rejected"
                 .to_string(),
         });
     }
@@ -2770,13 +2785,14 @@ pub fn analyze(
         compute_handle_findings(&defined_funcs, &import_func_meta, import_func_count);
     // FEAT-059: synthesise the sound findings into ranked remediation guidance
     // (pure synthesis over the results above; borrows before they are moved).
-    let (mut advisories, advisory_id_codes) = compute_advisories(
-        &gaps,
-        &trap_checks,
-        &handle_findings,
-        &stack_usage,
-        memory_min_bytes,
-    );
+    let (mut advisories, advisory_id_codes) =
+        compute_advisories(&gaps, &trap_checks, &handle_findings, memory_min_bytes);
+    if memory_count > 1 {
+        // The example would be about the first memory, whichever is accessed.
+        for a in advisories.iter_mut().filter(|a| a.code == "out-of-bounds") {
+            a.counterexample = None;
+        }
+    }
     // FEAT-064: give every advisory an identity that survives the next edit, so
     // a consumer comparing two runs can tell DISCHARGED from MOVED.
     let func_identities = stamp_obligation_ids(
@@ -2796,12 +2812,10 @@ pub fn analyze(
         stack_usage,
         reachable_from_exports,
         function_meta,
-        verified_premises,
         bit_facts,
         gaps,
         pentagon_facts,
         trap_checks,
-        wrap_gate_sites,
         float_facts,
         handle_findings,
         advisories,
@@ -2810,6 +2824,259 @@ pub fn analyze(
 }
 
 // ───────────────────────── FEAT-037 (DD-017) ─────────────────────────
+
+/// Is `op` one whose effect on control flow, memory and the operand stack the
+/// safety claims were built and tested for? The list is what is allowed, so an
+/// operator added to wasmparser later counts as unknown.
+fn op_in_claim_scope(op: &Operator<'_>) -> bool {
+    macro_rules! proposal_in_scope {
+        (mvp) => {
+            true
+        };
+        (sign_extension) => {
+            true
+        };
+        (saturating_float_to_int) => {
+            true
+        };
+        (bulk_memory) => {
+            true
+        };
+        (tail_call) => {
+            true
+        };
+        ($other:ident) => {
+            false
+        };
+    }
+    macro_rules! in_scope {
+        ($( @$proposal:ident $name:ident $({ $($arg:ident: $ty:ty),* })? => $visit:ident ($($ann:tt)*) )*) => {
+            match op {
+                $( Operator::$name { .. } => proposal_in_scope!($proposal), )*
+                #[allow(unreachable_patterns)]
+                _ => false,
+            }
+        };
+    }
+    wasmparser::for_each_operator!(in_scope)
+}
+
+/// After a function's walk, make its trap verdicts and call edges cover every
+/// site in its body.
+///
+/// The walk skips the body of an uninterpreted region and dead code, and stops
+/// tracking state where it degrades. Sites it never reached get a
+/// `PotentialTrap` and an edge to every possible target. In a loop that
+/// contains a degrade, what an earlier pass recorded was computed from a state
+/// that never converged, so it is replaced the same way.
+fn complete_function_sites(
+    func: &DefinedFunc<'_>,
+    gaps: &[Gap],
+    trap_checks: &mut Vec<TrapCheck>,
+    call_graph: &mut Vec<CallEdge>,
+    indirect_targets: &IndirectTargets,
+) {
+    let f = func.abs_index;
+    let ends = build_end_map(&func.ops);
+    let mut unconverged: Vec<(u32, u32)> = Vec::new();
+    for (opener, op) in func.ops.iter().enumerate() {
+        if let (Operator::Loop { .. }, Some(end)) = (op, ends[opener]) {
+            let range = (opener as u32, end as u32);
+            if gaps.iter().any(|g| {
+                g.func_index == f
+                    && g.kind != GapKind::UnmodeledControlFlow
+                    && (range.0..=range.1).contains(&g.pc)
+            }) {
+                unconverged.push(range);
+            }
+        }
+    }
+    let stale = |pc: u32| {
+        unconverged
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&pc))
+    };
+    trap_checks.retain(|t| t.func_index != f || !stale(t.pc));
+    call_graph.retain(|e| e.caller_func != f || !stale(e.pc));
+    // A loop body is walked several times: one edge per site, covering them all.
+    call_graph.sort_by_key(|e| (e.caller_func, e.pc));
+    call_graph.dedup_by(|next, kept| {
+        if (next.caller_func, next.pc) != (kept.caller_func, kept.pc) {
+            return false;
+        }
+        for t in &next.resolved_targets {
+            if !kept.resolved_targets.contains(t) {
+                kept.resolved_targets.push(*t);
+            }
+        }
+        if next.soundness == SoundnessTag::UnsoundFallback {
+            kept.soundness = SoundnessTag::UnsoundFallback;
+        }
+        kept.arg_ranges = join_locals(&kept.arg_ranges, &next.arg_ranges);
+        true
+    });
+    let checked: BTreeSet<u32> = trap_checks
+        .iter()
+        .filter(|t| t.func_index == f)
+        .map(|t| t.pc)
+        .collect();
+    let called: BTreeSet<u32> = call_graph
+        .iter()
+        .filter(|e| e.caller_func == f)
+        .map(|e| e.pc)
+        .collect();
+    for (pc, op) in func.ops.iter().enumerate() {
+        let pc = pc as u32;
+        if !checked.contains(&pc) {
+            push_unproven_trap_checks(op, f, pc, trap_checks);
+        }
+        if called.contains(&pc) {
+            continue;
+        }
+        let (indirect, (resolved_targets, soundness)) = match op {
+            Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
+                (false, (alloc::vec![*function_index], SoundnessTag::Sound))
+            }
+            Operator::CallIndirect { table_index, .. }
+            | Operator::ReturnCallIndirect { table_index, .. } => {
+                (true, indirect_targets.of_table(*table_index))
+            }
+            Operator::CallRef { .. } | Operator::ReturnCallRef { .. } => {
+                (true, indirect_targets.unknown())
+            }
+            _ => continue,
+        };
+        call_graph.push(CallEdge {
+            caller_func: f,
+            pc,
+            indirect,
+            resolved_targets,
+            soundness,
+            arg_ranges: Vec::new(),
+        });
+    }
+}
+
+/// Why the targets of an indirect call are not all known.
+fn why_targets_unknown(op: &Operator<'_>, host_writable: bool, mutated: bool) -> &'static str {
+    match op {
+        Operator::CallIndirect { table_index, .. }
+        | Operator::ReturnCallIndirect { table_index, .. } => {
+            if *table_index != 0 {
+                "scry follows only table 0, this call uses another one"
+            } else if host_writable {
+                "table 0 is imported or exported, code outside can change it"
+            } else if mutated {
+                "table 0 can change, the module writes to it"
+            } else {
+                "scry does not know all entries of table 0, or its maximum is missing or larger than its size (scry follows only tables of fixed size)"
+            }
+        }
+        _ => "scry does not follow function references",
+    }
+}
+
+/// Where an indirect call can go when its index says nothing.
+struct IndirectTargets {
+    /// Every function in table 0, if the table's contents are fully known.
+    table0: Option<Vec<u32>>,
+    /// Every function of this module whose reference can exist at run time. A
+    /// function from outside the module may also be called, so a set built from
+    /// this is not a complete answer.
+    referenced: Vec<u32>,
+}
+
+impl IndirectTargets {
+    fn of_table(&self, table_index: u32) -> (Vec<u32>, SoundnessTag) {
+        match &self.table0 {
+            Some(t) if table_index == 0 => (t.clone(), SoundnessTag::Sound),
+            _ => self.unknown(),
+        }
+    }
+
+    fn unknown(&self) -> (Vec<u32>, SoundnessTag) {
+        (self.referenced.clone(), SoundnessTag::UnsoundFallback)
+    }
+}
+
+/// Record `PotentialTrap` for `op` if it can trap on its operands.
+fn push_unproven_trap_checks(
+    op: &Operator<'_>,
+    func_index: u32,
+    pc: u32,
+    out: &mut Vec<TrapCheck>,
+) {
+    let mut push = |name: String, kind: TrapKind| {
+        out.push(TrapCheck {
+            func_index,
+            pc,
+            op: name,
+            kind,
+            verdict: TrapVerdict::PotentialTrap,
+        });
+    };
+    if let Some((name, _w, is_div_s)) = div_op_info(op) {
+        push(name.into(), TrapKind::DivByZero);
+        if is_div_s {
+            push(name.into(), TrapKind::SignedOverflow);
+        }
+    } else if is_memory_access(op) {
+        push(op_report_name(op), TrapKind::OutOfBounds);
+    }
+}
+
+/// The addresses an access at `addr + offset` can touch first. Wasm reads the
+/// 32-bit address as unsigned and adds the offset without wrapping.
+fn effective_address(addr: Interval, offset: u64) -> Interval {
+    const WRAP: i64 = 1 << 32;
+    let (lo, hi) = if addr.lo >= 0 {
+        (addr.lo, addr.hi)
+    } else if addr.hi < 0 {
+        (addr.lo + WRAP, addr.hi + WRAP)
+    } else {
+        (0, WRAP - 1)
+    };
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    Interval {
+        lo: lo.saturating_add(offset),
+        hi: hi.saturating_add(offset),
+    }
+}
+
+/// The first construct in each function, and any memory, that the safety claims
+/// were not built for, as `(function, pc, what)`.
+fn claim_blockers(
+    defined_funcs: &[DefinedFunc<'_>],
+    memory_count: u64,
+    memory_is_64: bool,
+    memory_is_shared: bool,
+    memory_custom_page: bool,
+    has_gc_types: bool,
+) -> Vec<(u32, u32, String)> {
+    let mut out: Vec<(u32, u32, String)> = Vec::new();
+    for (blocked, what) in [
+        (memory_count > 1, "a second memory"),
+        (memory_is_64, "a 64-bit memory"),
+        (memory_is_shared, "a shared memory"),
+        (memory_custom_page, "a custom memory page size"),
+        (has_gc_types, "a garbage-collected type"),
+    ] {
+        if blocked {
+            out.push((0, 0, what.to_string()));
+        }
+    }
+    for f in defined_funcs {
+        if let Some((pc, op)) = f
+            .ops
+            .iter()
+            .enumerate()
+            .find(|(_, op)| !op_in_claim_scope(op))
+        {
+            out.push((f.abs_index, pc as u32, op_report_name(op)));
+        }
+    }
+    out
+}
 
 /// FEAT-038: the page ceiling for memory index 0 — the declared maximum if any,
 /// else the architectural cap (2^48 for memory64, 65536 for memory32).
@@ -2826,7 +3093,7 @@ fn mem_page_ceiling(m: &ModuleCtx<'_>) -> i64 {
 /// the sound interval `[initial, ceiling]`. 64-bit memory returns an i64.
 #[inline]
 fn mem_size_value(m: &ModuleCtx<'_>, memidx: u32) -> AbstractValue {
-    if memidx != 0 || m.memory_count != 1 {
+    if memidx != 0 || m.memory_count != 1 || m.memory_custom_page {
         return AbstractValue::Unknown;
     }
     let lo = m.memory_initial_pages as i64;
@@ -3029,6 +3296,14 @@ fn compute_pentagon_facts(defined_funcs: &[DefinedFunc<'_>]) -> Vec<PentagonFact
                 Operator::I32LtU | Operator::I64LtU => true,
                 Operator::I32LtS | Operator::I64LtS => false,
                 _ => continue,
+            };
+            // `lt_u` reads the constant without a sign.
+            let bound = match (bound, &ops[pc + 2]) {
+                (PentagonBound::Const(c), Operator::I32LtU) => {
+                    PentagonBound::Const(c as u32 as i64)
+                }
+                (PentagonBound::Const(c), Operator::I64LtU) if c < 0 => continue,
+                _ => bound,
             };
             if !matches!(ops[pc + 3], Operator::If { .. }) {
                 continue;
@@ -3233,11 +3508,10 @@ fn classify_handle_import(name: &str) -> Option<HandleOp> {
 
 /// FEAT-049 (MF-007): the affine handle-state pass. Tracks each local's handle
 /// state ([`scry_handle::HandleState`]) across the canonical-ABI
-/// `local.get L; call [resource-drop|method|resource-rep] …` sites and reports
-/// DEFINITE use-after-drop / double-drop faults. Straight-line and conservative
-/// at control flow (all locals widen to `Top` — "maybe dropped" — at any
-/// branch/merge, so a definite fault is never reported across paths): sound in
-/// the "no false report" direction the AC requires. `import_func_meta[i]` is the
+/// `local.get L; call [resource-drop|method|resource-rep] …` sites and reports a
+/// use or a second drop after a drop, in straight-line code only: at any control
+/// flow all locals widen to `Top`. What it reports is a hint, see
+/// [`HandleFinding`]. `import_func_meta[i]` is the
 /// `module.field` of imported function `i` (`i < import_func_count`).
 fn compute_handle_findings(
     defined_funcs: &[DefinedFunc<'_>],
@@ -3280,7 +3554,6 @@ fn compute_handle_findings(
                     let Some(&st) = states.get(l) else { continue };
                     match op {
                         HandleOp::Drop => {
-                            // DEFINITE double-drop only when provably Dropped.
                             if st == HandleState::Dropped {
                                 findings.push(HandleFinding {
                                     func_index: func.abs_index,
@@ -3305,9 +3578,7 @@ fn compute_handle_findings(
                         }
                     }
                 }
-                // Control flow: widen every local to Top (maybe-dropped) so no
-                // DEFINITE fault is reported across a branch/merge — the sound
-                // "no false report" treatment.
+                // Control flow: nothing is reported across it.
                 Operator::Block { .. }
                 | Operator::Loop { .. }
                 | Operator::If { .. }
@@ -3316,6 +3587,10 @@ fn compute_handle_findings(
                 | Operator::Br { .. }
                 | Operator::BrIf { .. }
                 | Operator::BrTable { .. }
+                | Operator::Unreachable
+                | Operator::ReturnCall { .. }
+                | Operator::ReturnCallIndirect { .. }
+                | Operator::ReturnCallRef { .. }
                 | Operator::Return => {
                     for s in states.iter_mut() {
                         *s = HandleState::Top;
@@ -3366,7 +3641,7 @@ fn trap_counterexample(kind: TrapKind, op: &str, memory_size_bytes: u64) -> Coun
             let addr = memory_size_bytes.min(i64::MAX as u64) as i64;
             Counterexample {
                 trigger: alloc::format!(
-                    "an effective address at or beyond the memory's current size ({memory_size_bytes} bytes)"
+                    "an effective address at or beyond the memory's declared size ({memory_size_bytes} bytes), if the memory has not grown"
                 ),
                 witness: alloc::vec![CxAssign {
                     operand: "address".into(),
@@ -3380,9 +3655,8 @@ fn trap_counterexample(kind: TrapKind, op: &str, memory_size_bytes: u64) -> Coun
 /// FEAT-059 (REQ-018): synthesise the sound findings into ranked, actionable
 /// remediation advisories. Pure synthesis over already-computed results — it
 /// introduces NO new unsoundness, and each advisory is only as strong as the
-/// finding it derives from (a POTENTIAL-TRAP becomes an `UnprovenObligation`,
-/// never a `DefiniteFault`). Ranked DefiniteFault > UnprovenObligation >
-/// PrecisionGap > LeverageableFact.
+/// finding it derives from. Ranked UnprovenObligation > PrecisionGap >
+/// LeverageableFact.
 /// FEAT-064 (REQ-020, DD-020): the STRUCTURAL KEY of every operator in a body —
 /// the part of an obligation identity that survives an edit.
 ///
@@ -3668,8 +3942,7 @@ fn stamp_obligation_ids(
             .find(|m| m.func_index == f.abs_index)
             .and_then(|m| m.name.as_deref());
         // FEAT-065 (REQ-021): the shape hash is computed for EVERY function
-        // (not only the unnamed tier) — it is the adjudicator's discriminator
-        // between `still-open-untouched` and `still-open-after-edit`.
+        // (not only the unnamed tier).
         let body_hash = body_shape_hash(&f.ops);
         // FEAT-087 (scry#122 item 2): the third element is a SECOND,
         // INDEPENDENT bit — "does this ident survive an edit to its own body?"
@@ -3715,686 +3988,6 @@ fn stamp_obligation_ids(
     func_identities
 }
 
-// ───────────────────────── FEAT-065 (REQ-021) ─────────────────────────
-
-/// FEAT-065 (REQ-021): the verdict [`verify_against`] assigns to ONE obligation
-/// when a fresh analysis is compared against a prior one.
-///
-/// `Discharged` is a CERTAINTY claim and is guarded the way the analyzer guards
-/// PROVEN-SAFE: it is claimed only when every precondition holds (see
-/// [`verify_against`]); everything short of that degrades to `Uncertain`, never
-/// up to `Discharged`.
-///
-/// HONEST CONSEQUENCE, stated up front (FEAT-087 measured 10,520 of 10,520 on a
-/// stripped build): on a STRIPPED module every obligation-carrying function
-/// falls to the body-shape-hash identity tier, whose ident does not survive an
-/// edit to its own body — so `ident_survives_own_edit` is false for EVERY
-/// obligation and `Discharged` is UNREACHABLE. Stripping is standard in release
-/// builds: on that common production shape a fix-verify loop cannot converge on
-/// a `Discharged` verdict, and the honest answer it gets is `Uncertain`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VerifyVerdict {
-    /// A CERTAINTY claim: the obligation was open, the same site now carries a
-    /// proof of safety, and every identity precondition held (four-term
-    /// conjunction + shape-unchanged corroboration). The fix worked.
-    Discharged,
-    /// The site survives, the obligation persists, and the function body's
-    /// operator shape did NOT change: genuinely not addressed.
-    StillOpenUntouched,
-    /// The site survives, the obligation persists, and the body DID change.
-    /// scry cannot distinguish an ineffective fix from one it cannot see
-    /// (FEAT-089) — explicitly NOT a failure signal to an agent.
-    StillOpenAfterEdit,
-    /// A previously PROVEN-SAFE site is no longer proven safe. Fails the gate.
-    Regressed,
-    /// The identity survived but its position (function index) changed — the
-    /// module was edited around it. Informational; NOT progress.
-    Moved,
-    /// The site is gone because the code is gone (function deleted, or a
-    /// same-kind operator removed from the region). NEVER a discharge:
-    /// deleting the code that carried an unproven obligation proves nothing.
-    RemovedWithCode,
-    /// Some precondition of a certainty claim is unmet: identity not
-    /// comparable across builds, identity destroyed by its own edit, group
-    /// membership changed, body shape changed under a would-be discharge,
-    /// ambiguous identity, or no prior state to compare against.
-    Uncertain,
-}
-
-impl VerifyVerdict {
-    /// Stable machine-readable name (what a JSON surface emits).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            VerifyVerdict::Discharged => "discharged",
-            VerifyVerdict::StillOpenUntouched => "still-open-untouched",
-            VerifyVerdict::StillOpenAfterEdit => "still-open-after-edit",
-            VerifyVerdict::Regressed => "regressed",
-            VerifyVerdict::Moved => "moved",
-            VerifyVerdict::RemovedWithCode => "removed-with-code",
-            VerifyVerdict::Uncertain => "uncertain",
-        }
-    }
-}
-
-/// FEAT-065 (REQ-021): the adjudication of one obligation across two runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObligationVerdict {
-    /// The verdict.
-    pub verdict: VerifyVerdict,
-    /// The obligation's site identity ([`Advisory::site_key`]) — the matching
-    /// key. Matching is by `site_key`, NEVER by `obligation_id`: the id embeds
-    /// the advisory code, which changes on the very transition being detected.
-    pub site_key: String,
-    /// The obligation's ordinal domain ([`Advisory::group_key`]).
-    pub group_key: String,
-    /// The advisory code of the obligation being adjudicated
-    /// (e.g. `div-by-zero`).
-    pub code: String,
-    /// Function index in the BEFORE run (`None` for an obligation that has no
-    /// before-state, i.e. `introduced`).
-    pub before_func_index: Option<u32>,
-    /// Function index in the AFTER run (`None` when the site is gone).
-    pub after_func_index: Option<u32>,
-    /// TRUE for an obligation in the AFTER run at a site that had NO advisory
-    /// at all in the BEFORE run: introduced by the edit (or surfaced by
-    /// identity churn — indistinguishable, and both fail the gate). An agent
-    /// that fixed A while breaking B must not pass clean.
-    pub introduced: bool,
-    /// Human/agent rationale — for `Uncertain`, names the failed precondition.
-    pub reason: String,
-}
-
-/// FEAT-065 (REQ-021): the full adjudication of an AFTER run against a BEFORE
-/// run. See [`verify_against`].
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct VerifyReport {
-    /// One entry per adjudicated obligation: every open obligation of the
-    /// BEFORE run, every regression, and every introduced obligation of the
-    /// AFTER run.
-    pub verdicts: Vec<ObligationVerdict>,
-}
-
-impl VerifyReport {
-    /// Count of verdicts of one kind.
-    pub fn count(&self, v: VerifyVerdict) -> usize {
-        self.verdicts.iter().filter(|o| o.verdict == v).count()
-    }
-
-    /// The machine-usable gate: FALSE when the edit regressed a proven-safe
-    /// site or introduced a new obligation. `Uncertain` and `still-open-*` do
-    /// NOT fail the gate — an agent is failed on positive evidence of harm,
-    /// never on scry's inability to see its fix.
-    pub fn gate_pass(&self) -> bool {
-        !self
-            .verdicts
-            .iter()
-            .any(|o| o.verdict == VerifyVerdict::Regressed || o.introduced)
-    }
-
-    /// Process-exit-code mapping of [`Self::gate_pass`] (0 = pass, 1 = fail).
-    pub fn exit_code(&self) -> i32 {
-        i32::from(!self.gate_pass())
-    }
-}
-
-/// FEAT-065 (REQ-021): adjudicate a fresh analysis (`after`) against a prior
-/// one (`before`) — scry judging its own oracle, conservative by construction.
-///
-/// Emits one [`ObligationVerdict`] for (a) every OPEN obligation of the
-/// `before` run, (b) every regression of a previously PROVEN-SAFE site, and
-/// (c) every obligation of the `after` run at a site with no prior advisory
-/// (`introduced`). Matching is by [`Advisory::site_key`], NEVER by
-/// `obligation_id` — several obligations share a site, and while FEAT-089
-/// made a trap obligation's id survive its own open→proven flip (a
-/// `proven-safe` advisory is keyed by the obligation code it discharges),
-/// every OTHER advisory's id still embeds its surfaced code, so the site is
-/// the one join key that is stable across every transition.
-///
-/// `Discharged` is a certainty claim, guarded like the analyzer guards
-/// PROVEN-SAFE. It requires ALL of:
-///   1. the site was matched by `site_key` and the after-run carries a proof
-///      of safety there ([`AdvisoryClass::LeverageableFact`]) with no
-///      persisting open advisory of the same code;
-///   2. `!id_build_local` on both sides (FEAT-077 — build-local keys are not
-///      comparable across builds at all);
-///   3. `ident_survives_own_edit` on both sides (FEAT-087 — a body-derived
-///      identity is destroyed by the very edit being adjudicated; on a
-///      STRIPPED module this term is false for EVERY obligation, so
-///      `Discharged` is UNREACHABLE there — the honest production-shape
-///      consequence, stated rather than discovered);
-///   4. the ordinal domain's membership (`group_key` population) is unchanged
-///      (DD-021 — `survivor_inherits_deleted_identity` admits a false
-///      discharge otherwise);
-///   5. the containing function's OPERATOR SHAPE is unchanged
-///      ([`FuncIdentity::body_shape_hash`]). This is the content
-///      corroboration REQ-021's review made mandatory: a cardinality-
-///      preserving delete+insert leaves the group membership byte-identical
-///      (the case that falsified DD-021's rationale), so terms 1–4 alone
-///      still admit a false discharge. A shape-preserving edit cannot delete
-///      or insert an operator, so under term 5 site correspondence is exact —
-///      which is also why term 5 subsumes term 4 (same shape ⇒ same groups);
-///      term 4 is kept as an explicit, independently-checked conjunct.
-///
-/// Consequently a discharge is claimable on exactly two edit shapes: a fix in
-/// ANOTHER function (the obligation's own body untouched), and an
-/// immediates-only fix in the same function (`i32.const 0` → `i32.const 7`).
-/// Everything else that looks like open→safe degrades to `Uncertain` — a
-/// sound checker that over-claims a discharge is the same error as an unsound
-/// analysis, one layer up.
-pub fn verify_against(before: &AnalysisResult, after: &AnalysisResult) -> VerifyReport {
-    use alloc::collections::{BTreeMap, BTreeSet};
-
-    let module_site = site_key_of("<module>", "", "<module>", 0);
-
-    // Per-function identity lookups (by index within a run, by ident across).
-    let by_index = |r: &AnalysisResult| -> BTreeMap<u32, FuncIdentity> {
-        r.func_identities
-            .iter()
-            .map(|f| (f.func_index, f.clone()))
-            .collect()
-    };
-    let b_funcs = by_index(before);
-    let a_funcs = by_index(after);
-    let by_ident = |r: &AnalysisResult| -> BTreeMap<String, Vec<u32>> {
-        let mut m: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for f in &r.func_identities {
-            m.entry(f.ident.clone()).or_default().push(f.func_index);
-        }
-        m
-    };
-    let b_idents = by_ident(before);
-    let a_idents = by_ident(after);
-
-    // Site → advisories (non-empty keys only; module-scoped handled apart).
-    fn site_map(r: &AnalysisResult) -> BTreeMap<String, Vec<&Advisory>> {
-        let mut m: BTreeMap<String, Vec<&Advisory>> = BTreeMap::new();
-        for adv in r.advisories.iter().filter(|x| !x.site_key.is_empty()) {
-            m.entry(adv.site_key.clone()).or_default().push(adv);
-        }
-        m
-    }
-    let b_sites = site_map(before);
-    let a_sites = site_map(after);
-
-    // A site key claimed by advisories of MORE THAN ONE function in one run
-    // (two byte-identical unnamed bodies, a duplicated name) cannot be matched
-    // — every conclusion over it degrades to Uncertain.
-    let ambiguous = |list: &[&Advisory]| -> bool {
-        list.iter()
-            .map(|x| x.func_index)
-            .collect::<BTreeSet<_>>()
-            .len()
-            > 1
-    };
-
-    // Ordinal-domain population: group_key → its distinct site keys.
-    let group_pop =
-        |sites: &BTreeMap<String, Vec<&Advisory>>| -> BTreeMap<String, BTreeSet<String>> {
-            let mut m: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            for list in sites.values() {
-                for adv in list {
-                    m.entry(adv.group_key.clone())
-                        .or_default()
-                        .insert(adv.site_key.clone());
-                }
-            }
-            m
-        };
-    let b_groups = group_pop(&b_sites);
-    let a_groups = group_pop(&a_sites);
-    let group_count = |m: &BTreeMap<String, BTreeSet<String>>, k: &str| -> usize {
-        m.get(k).map(|s| s.len()).unwrap_or(0)
-    };
-
-    // Module-scope edit signal: the multiset of body shapes across the module.
-    fn body_multiset(r: &AnalysisResult) -> Vec<&str> {
-        let mut v: Vec<&str> = r
-            .func_identities
-            .iter()
-            .map(|f| f.body_shape_hash.as_str())
-            .collect();
-        v.sort_unstable();
-        v
-    }
-    let module_bodies_changed = body_multiset(before) != body_multiset(after);
-
-    // An AMBIGUOUS site (claimed by several byte-identical unnamed bodies, or
-    // by duplicated names) cannot be attributed function-by-function — but the
-    // POPULATION argument still holds: when the site's full advisory multiset
-    // (code + class) and the claiming functions' body-shape multiset are both
-    // unchanged across the runs, every one of its obligations persists
-    // wholesale in an unchanged body, and each is honestly
-    // `still-open-untouched`. Measured need: 30 of 10,558 self-comparison
-    // verdicts on scry's own module sit on 15 such duplicate-body sites.
-    // Anything short of both equalities stays `Uncertain` — attribution of a
-    // CHANGE inside an ambiguous group is exactly what cannot be done.
-    let population_stable = |site: &str| -> bool {
-        let (Some(bl), Some(al)) = (b_sites.get(site), a_sites.get(site)) else {
-            return false;
-        };
-        let sig = |list: &[&Advisory], funcs: &BTreeMap<u32, FuncIdentity>| {
-            let mut codes: Vec<(String, u8)> = list
-                .iter()
-                .map(|x| (x.code.clone(), x.class.rank()))
-                .collect();
-            codes.sort_unstable();
-            let mut hashes: Vec<String> = list
-                .iter()
-                .map(|x| x.func_index)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|fi| funcs.get(&fi).map(|f| f.body_shape_hash.clone()))
-                .collect();
-            hashes.sort_unstable();
-            (codes, hashes)
-        };
-        sig(bl, &b_funcs) == sig(al, &a_funcs)
-    };
-
-    let mut verdicts: Vec<ObligationVerdict> = Vec::new();
-    let mut push = |verdict: VerifyVerdict,
-                    site_key: &str,
-                    group_key: &str,
-                    code: &str,
-                    bfi: Option<u32>,
-                    afi: Option<u32>,
-                    introduced: bool,
-                    reason: &str| {
-        verdicts.push(ObligationVerdict {
-            verdict,
-            site_key: site_key.into(),
-            group_key: group_key.into(),
-            code: code.into(),
-            before_func_index: bfi,
-            after_func_index: afi,
-            introduced,
-            reason: reason.into(),
-        });
-    };
-
-    // ── pass 1: every OPEN obligation of the before run ─────────────────────
-    for b in before
-        .advisories
-        .iter()
-        .filter(|x| x.class.is_open_obligation())
-    {
-        if b.site_key.is_empty() {
-            push(
-                VerifyVerdict::Uncertain,
-                "",
-                &b.group_key,
-                &b.code,
-                Some(b.func_index),
-                None,
-                false,
-                "no identity was stamped on this obligation; nothing can be matched",
-            );
-            continue;
-        }
-        // Module-scoped obligation (`unbounded-stack`): the `<module>` ident
-        // cannot alias, but scry does not adjudicate a module-scoped
-        // discharge — a vanished module obligation stays Uncertain.
-        if b.site_key == module_site {
-            let persists = after.advisories.iter().any(|x| {
-                x.site_key == module_site && x.code == b.code && x.class.is_open_obligation()
-            });
-            if persists {
-                let (v, why) = if module_bodies_changed {
-                    (
-                        VerifyVerdict::StillOpenAfterEdit,
-                        "the module-scoped obligation persists and the module was edited",
-                    )
-                } else {
-                    (
-                        VerifyVerdict::StillOpenUntouched,
-                        "the module-scoped obligation persists and no function body changed",
-                    )
-                };
-                push(
-                    v,
-                    &b.site_key,
-                    &b.group_key,
-                    &b.code,
-                    Some(b.func_index),
-                    Some(b.func_index),
-                    false,
-                    why,
-                );
-            } else {
-                push(
-                    VerifyVerdict::Uncertain,
-                    &b.site_key,
-                    &b.group_key,
-                    &b.code,
-                    Some(b.func_index),
-                    None,
-                    false,
-                    "the module-scoped obligation is no longer reported; scry does not adjudicate module-scoped discharge",
-                );
-            }
-            continue;
-        }
-
-        let b_list = b_sites
-            .get(&b.site_key)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        if ambiguous(b_list) {
-            if population_stable(&b.site_key) {
-                push(
-                    VerifyVerdict::StillOpenUntouched,
-                    &b.site_key,
-                    &b.group_key,
-                    &b.code,
-                    Some(b.func_index),
-                    None,
-                    false,
-                    "the site is claimed by several identical functions, but its advisory population and every claiming body are unchanged wholesale; each obligation persists untouched",
-                );
-            } else {
-                push(
-                    VerifyVerdict::Uncertain,
-                    &b.site_key,
-                    &b.group_key,
-                    &b.code,
-                    Some(b.func_index),
-                    None,
-                    false,
-                    "this site key is claimed by more than one function in the before run and its population changed; matching is ambiguous",
-                );
-            }
-            continue;
-        }
-
-        match a_sites.get(&b.site_key) {
-            Some(a_list) => {
-                if ambiguous(a_list) {
-                    if population_stable(&b.site_key) {
-                        push(
-                            VerifyVerdict::StillOpenUntouched,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            None,
-                            false,
-                            "the site is claimed by several identical functions, but its advisory population and every claiming body are unchanged wholesale; each obligation persists untouched",
-                        );
-                    } else {
-                        push(
-                            VerifyVerdict::Uncertain,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            None,
-                            false,
-                            "this site key is claimed by more than one function in the after run and its population changed; matching is ambiguous",
-                        );
-                    }
-                    continue;
-                }
-                let afi = a_list[0].func_index;
-                let shape_unchanged = match (b_funcs.get(&b.func_index), a_funcs.get(&afi)) {
-                    (Some(x), Some(y)) => Some(x.body_shape_hash == y.body_shape_hash),
-                    _ => None,
-                };
-                let same_code_open = a_list
-                    .iter()
-                    .any(|x| x.code == b.code && x.class.is_open_obligation());
-                let proven_safe = a_list
-                    .iter()
-                    .find(|x| x.class == AdvisoryClass::LeverageableFact);
-
-                if same_code_open {
-                    match shape_unchanged {
-                        Some(false) => push(
-                            VerifyVerdict::StillOpenAfterEdit,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            "the obligation persists and the function body changed; scry cannot distinguish an ineffective fix from one it cannot see — not a failure signal",
-                        ),
-                        Some(true) if b.func_index != afi => push(
-                            VerifyVerdict::Moved,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            "identity and body are unchanged but the function index shifted; informational, not progress",
-                        ),
-                        Some(true) => push(
-                            VerifyVerdict::StillOpenUntouched,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            "the obligation persists and the function body's operator shape is unchanged; genuinely not addressed",
-                        ),
-                        None => push(
-                            VerifyVerdict::Uncertain,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            "no function identity record on one side; the edit state cannot be corroborated",
-                        ),
-                    }
-                } else if proven_safe.is_some() {
-                    // Candidate discharge. Every conjunct must hold; the first
-                    // failure names itself (a certainty claim degrades, never
-                    // rounds up).
-                    let safe = proven_safe.unwrap();
-                    let reason_failed = if b.id_build_local || safe.id_build_local {
-                        Some(
-                            "id_build_local: this identity is not comparable across builds (FEAT-077)",
-                        )
-                    } else if !b.ident_survives_own_edit || !safe.ident_survives_own_edit {
-                        Some(
-                            "ident_survives_own_edit is false: a body-derived identity cannot corroborate a discharge (FEAT-087); on a stripped module this holds for every obligation, so discharged is unreachable there",
-                        )
-                    } else if group_count(&b_groups, &b.group_key)
-                        != group_count(&a_groups, &b.group_key)
-                    {
-                        Some(
-                            "the ordinal domain's membership changed; a surviving site may have inherited a deleted sibling's identity (DD-021)",
-                        )
-                    } else if shape_unchanged != Some(true) {
-                        Some(
-                            "the function's operator shape changed: a same-kind delete+insert is indistinguishable from a fix at this site (the case that falsified DD-021), so the open→safe transition cannot be attributed",
-                        )
-                    } else {
-                        None
-                    };
-                    match reason_failed {
-                        None => push(
-                            VerifyVerdict::Discharged,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            "the obligation is now proven safe at the same site, the identity is comparable and edit-stable, the ordinal domain is unchanged, and the operator shape is unchanged (site correspondence exact)",
-                        ),
-                        Some(why) => push(
-                            VerifyVerdict::Uncertain,
-                            &b.site_key,
-                            &b.group_key,
-                            &b.code,
-                            Some(b.func_index),
-                            Some(afi),
-                            false,
-                            why,
-                        ),
-                    }
-                } else {
-                    push(
-                        VerifyVerdict::Uncertain,
-                        &b.site_key,
-                        &b.group_key,
-                        &b.code,
-                        Some(b.func_index),
-                        Some(afi),
-                        false,
-                        "the site survives but carries neither the obligation nor a proof of safety",
-                    );
-                }
-            }
-            None => {
-                // The site key is gone. A missing key is evidence the code is
-                // gone ONLY under the comparability conjunction (FEAT-087).
-                if b.id_build_local || !b.ident_survives_own_edit {
-                    push(
-                        VerifyVerdict::Uncertain,
-                        &b.site_key,
-                        &b.group_key,
-                        &b.code,
-                        Some(b.func_index),
-                        None,
-                        false,
-                        "the site key is absent but this identity tier cannot distinguish deletion from identity churn; a missing key is not evidence the code is gone",
-                    );
-                    continue;
-                }
-                let ident = b_funcs.get(&b.func_index).map(|f| f.ident.clone());
-                let unique_before = ident
-                    .as_deref()
-                    .map(|i| b_idents.get(i).map(|v| v.len()) == Some(1))
-                    .unwrap_or(false);
-                let in_after = ident.as_deref().and_then(|i| a_idents.get(i));
-                match (unique_before, in_after) {
-                    (true, None) => push(
-                        VerifyVerdict::RemovedWithCode,
-                        &b.site_key,
-                        &b.group_key,
-                        &b.code,
-                        Some(b.func_index),
-                        None,
-                        false,
-                        "the containing function was deleted (its identity is absent from the after run); removal is not a discharge",
-                    ),
-                    (true, Some(v)) if v.len() == 1 => {
-                        if group_count(&a_groups, &b.group_key)
-                            < group_count(&b_groups, &b.group_key)
-                        {
-                            push(
-                                VerifyVerdict::RemovedWithCode,
-                                &b.site_key,
-                                &b.group_key,
-                                &b.code,
-                                Some(b.func_index),
-                                Some(v[0]),
-                                false,
-                                "a same-kind operator was removed from this region (the ordinal domain shrank); attribution within the group is positional (DD-020), but the removed code is certainly not a discharge",
-                            );
-                        } else {
-                            push(
-                                VerifyVerdict::Uncertain,
-                                &b.site_key,
-                                &b.group_key,
-                                &b.code,
-                                Some(b.func_index),
-                                Some(v[0]),
-                                false,
-                                "the site key is absent while the function survives and the ordinal domain did not shrink; the site's fate cannot be attributed",
-                            );
-                        }
-                    }
-                    _ => push(
-                        VerifyVerdict::Uncertain,
-                        &b.site_key,
-                        &b.group_key,
-                        &b.code,
-                        Some(b.func_index),
-                        None,
-                        false,
-                        "the containing function's identity is not unique enough to pair across the runs",
-                    ),
-                }
-            }
-        }
-    }
-
-    // ── pass 2: regressions of previously PROVEN-SAFE sites ────────────────
-    // Alarming is the safe direction: a false regression blocks a merge, a
-    // missed one ships an unproven trap behind a stale green. COUNT-aware so a
-    // duplicated (ambiguous) site cannot hide one copy regressing behind a
-    // sibling that was open all along.
-    let open_code_count = |list: &[&Advisory], code: &str| -> usize {
-        list.iter()
-            .filter(|x| x.code == code && x.class.is_open_obligation())
-            .count()
-    };
-    for (site, a_list) in &a_sites {
-        let Some(b_list) = b_sites.get(site) else {
-            continue;
-        };
-        if !b_list
-            .iter()
-            .any(|x| x.class == AdvisoryClass::LeverageableFact)
-        {
-            continue;
-        }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for a in a_list.iter().filter(|x| x.class.is_open_obligation()) {
-            if !seen.insert(a.code.as_str()) {
-                continue;
-            }
-            let n_after = open_code_count(a_list, &a.code);
-            let n_before = open_code_count(b_list, &a.code);
-            if n_after > n_before {
-                push(
-                    VerifyVerdict::Regressed,
-                    site,
-                    &a.group_key,
-                    &a.code,
-                    Some(b_list[0].func_index),
-                    Some(a.func_index),
-                    false,
-                    "this site was PROVEN-SAFE in the before run and now carries an open obligation; the edit broke it",
-                );
-            }
-        }
-    }
-
-    // ── pass 3: obligations introduced at sites with NO prior advisory ─────
-    // An agent that fixed A while breaking B must not pass clean (AC12).
-    for a in after
-        .advisories
-        .iter()
-        .filter(|x| x.class.is_open_obligation())
-    {
-        if a.site_key.is_empty() || a.site_key == module_site {
-            continue;
-        }
-        if b_sites.contains_key(&a.site_key) {
-            continue;
-        }
-        push(
-            VerifyVerdict::Uncertain,
-            &a.site_key,
-            &a.group_key,
-            &a.code,
-            None,
-            Some(a.func_index),
-            true,
-            "an open obligation exists at a site with no prior advisory: introduced by the edit, or surfaced by identity churn — indistinguishable, and neither passes the gate",
-        );
-    }
-
-    VerifyReport { verdicts }
-}
-
 /// Returns the advisories PLUS a parallel per-advisory IDENTITY code
 /// (FEAT-089): `Some(code)` where the advisory's identity must be keyed by an
 /// obligation code that differs from its surfaced `code`, `None` to key by
@@ -4402,40 +3995,41 @@ pub fn verify_against(before: &AnalysisResult, after: &AnalysisResult) -> Verify
 /// their identity is the OBLIGATION they discharge (`div-by-zero` /
 /// `signed-overflow` / `out-of-bounds`), not the verdict — so the obligation's
 /// `obligation_id` is STABLE across the open→proven flip, which is what lets
-/// an adjudicator address "the div-by-zero obligation at this site" before AND
+/// a reader address "the div-by-zero obligation at this site" before AND
 /// after a fix. The vectors are index-parallel by construction; every `push`
 /// to one pushes to the other.
 fn compute_advisories(
     gaps: &[Gap],
     trap_checks: &[TrapCheck],
     handle_findings: &[HandleFinding],
-    stack_usage: &StackUsage,
     memory_size_bytes: u64,
 ) -> (Vec<Advisory>, Vec<Option<&'static str>>) {
     let mut out: Vec<Advisory> = Vec::new();
     let mut id_codes: Vec<Option<&'static str>> = Vec::new();
 
-    // (a) DefiniteFault — handle-lifetime bugs scry PROVED.
+    // (a) UnprovenObligation — a handle passed on after a drop.
     for h in handle_findings {
         let (code, what, action) = match h.kind {
             HandleFindingKind::UseAfterDrop => (
-                "use-after-drop",
-                "used after it was already dropped",
-                "remove the post-drop use, or drop the handle only after its last use — an `own` handle is affine (usable many times, dropped exactly once)",
+                "possible-use-after-drop",
+                "used",
+                "use the handle only before its drop",
             ),
             HandleFindingKind::DoubleDrop => (
-                "double-drop",
-                "dropped a second time after it was already dropped",
-                "remove the redundant `resource.drop`; a handle must be dropped exactly once",
+                "possible-double-drop",
+                "dropped again",
+                "drop a handle only once",
             ),
         };
         out.push(Advisory {
             func_index: h.func_index,
             pc: h.pc,
-            class: AdvisoryClass::DefiniteFault,
+            class: AdvisoryClass::UnprovenObligation,
             code: code.into(),
             detail: alloc::format!(
-                "The resource handle in local {} is {} (via `{}`).",
+                "Local {} is passed to a `resource.drop` and then {} (via `{}`), with no new \
+                 value in between. This is a fault only if the code runs and the number still \
+                 stands for the dropped handle; scry has shown neither.",
                 h.local_index,
                 what,
                 h.via
@@ -4479,12 +4073,12 @@ fn compute_advisories(
                     class: AdvisoryClass::UnprovenObligation,
                     code: code.into(),
                     detail: alloc::format!(
-                        "scry could not prove `{}` cannot {} on some run (POTENTIAL-TRAP). This is not a proof that it DOES trap — only that safety is not established.",
+                        "scry could not rule out for `{}`: {} (POTENTIAL-TRAP). This does not say that it happens.",
                         t.op, trap
                     ),
                     suggested_action: action.into(),
                     verification: alloc::format!(
-                        "re-run scry: the `{}` {} trap_check at this pc becomes ProvenSafe",
+                        "re-run scry: the `{}` {} trap_check of this operation becomes ProvenSafe",
                         t.op, code
                     ),
                     counterexample: Some(trap_counterexample(t.kind, &t.op, memory_size_bytes)),
@@ -4508,24 +4102,18 @@ fn compute_advisories(
                     pc: t.pc,
                     class: AdvisoryClass::LeverageableFact,
                     code: "proven-safe".into(),
-                    detail: alloc::format!(
-                        "scry PROVED `{}` cannot {} on any run.",
-                        t.op, trap
-                    ),
-                    suggested_action: alloc::format!(
-                        "you may rely on this: a defensive runtime check for {} here is redundant and can be soundly elided",
-                        trap
-                    ),
+                    detail: alloc::format!("scry's verdict on `{}`: no {} here.", t.op, trap),
+                    suggested_action: alloc::format!("none needed for {}", trap),
                     verification: alloc::format!(
                         "the `{}` trap_check stays ProvenSafe after the change",
                         t.op
                     ),
                     counterexample: None,
-                obligation_id: String::new(),
-                site_key: String::new(),
-                group_key: String::new(),
-            id_build_local: false,
-            ident_survives_own_edit: true,
+                    obligation_id: String::new(),
+                    site_key: String::new(),
+                    group_key: String::new(),
+                    id_build_local: false,
+                    ident_survives_own_edit: true,
                 });
                 // FEAT-089: the identity of a proven-safe fact is the
                 // OBLIGATION it discharges, so the id survives the verdict
@@ -4552,11 +4140,11 @@ fn compute_advisories(
             ),
             GapKind::UnmodeledMemoryAddress => (
                 "unmodeled-memory-address",
-                "the memory address is not an i32-shaped value scry can track, so the region state is scrubbed; compute the address as a tracked i32 if precision here matters",
+                "scry has no value for the memory address, so it gives up on the rest of the function; compute the address from locals and constants if precision here matters",
             ),
             GapKind::UnmodeledControlFlow => (
                 "unmodeled-control-flow",
-                "a typed `if`/`block` region is handled by write-set havoc (its written locals widen to ⊤); simplify the region or accept the local precision loss",
+                "scry does not analyse the inside of this region and forgets the locals it writes; simplify the region or accept the precision loss",
             ),
         };
         out.push(Advisory {
@@ -4573,30 +4161,6 @@ fn compute_advisories(
                 "re-run scry: the gap at fn{}:{} is gone (or no longer reached)",
                 g.func_index, g.pc
             ),
-            counterexample: None,
-                obligation_id: String::new(),
-                site_key: String::new(),
-                group_key: String::new(),
-            id_build_local: false,
-            ident_survives_own_edit: true,
-        });
-        id_codes.push(None);
-    }
-
-    // (b′) UnprovenObligation — an unbounded worst-case shadow stack.
-    if stack_usage.max_stack_bytes == StackBound::Unbounded {
-        out.push(Advisory {
-            func_index: 0,
-            pc: 0,
-            class: AdvisoryClass::UnprovenObligation,
-            code: "unbounded-stack".into(),
-            detail:
-                "the module's worst-case shadow-stack usage could not be bounded (recursion, or an unresolvable / growable / host-writable indirect-call table)."
-                    .into(),
-            suggested_action:
-                "break the recursion, or make the dispatch table non-growable and fully enumerable (so call_indirect targets resolve), to obtain a finite bound"
-                    .into(),
-            verification: "re-run scry: stack_usage.max_stack_bytes becomes Bytes(n)".into(),
             counterexample: None,
                 obligation_id: String::new(),
                 site_key: String::new(),
@@ -4722,7 +4286,7 @@ enum StepOutcome {
 fn top_input_locals(func: &DefinedFunc<'_>) -> Vec<AbstractValue> {
     let mut locals: Vec<AbstractValue> = Vec::with_capacity(func.params.len());
     for ty in &func.params {
-        locals.push(initial_abstract_for(*ty));
+        locals.push(top_for(*ty));
     }
     for ty in &func.declared_locals {
         locals.push(zero_for(*ty));
@@ -4740,7 +4304,7 @@ fn arg_bound_locals(func: &DefinedFunc<'_>, args: &[AbstractValue]) -> Vec<Abstr
     for (i, ty) in func.params.iter().enumerate() {
         match args.get(i) {
             Some(v) => locals.push(clone_value(v)),
-            None => locals.push(initial_abstract_for(*ty)),
+            None => locals.push(top_for(*ty)),
         }
     }
     for ty in &func.declared_locals {
@@ -4799,9 +4363,8 @@ fn top_for(ty: wasmparser::ValType) -> AbstractValue {
 /// with `top` params and `emit_points = Some(..)` to produce the real
 /// invariant bundle.
 ///
-/// Returns the operand-stack state at the point the body finished
-/// (fall-through `end` or `return`), from which the caller extracts
-/// the result abstract values.
+/// Returns the function's results, joined over every exit: the final `end`,
+/// each `return` and each branch to the function's own label.
 /// FEAT-016 slice-1: pair each structured-control opener (`block` / `loop`
 /// / `if`) with its matching `end`. `end_at[pc] = Some(end_pc)` when the op
 /// at `pc` opens a region closing at `end_pc`; `None` otherwise. The
@@ -4812,10 +4375,15 @@ fn build_end_map(ops: &[Operator<'_>]) -> Vec<Option<usize>> {
     let mut open: Vec<usize> = Vec::new();
     for (pc, op) in ops.iter().enumerate() {
         match op {
-            Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+            Operator::Block { .. }
+            | Operator::Loop { .. }
+            | Operator::If { .. }
+            | Operator::TryTable { .. }
+            | Operator::Try { .. } => {
                 open.push(pc);
             }
-            Operator::End => {
+            // `delegate` closes a legacy `try` in place of its `end`.
+            Operator::End | Operator::Delegate { .. } => {
                 if let Some(opener) = open.pop() {
                     end_at[opener] = Some(pc);
                 }
@@ -4844,6 +4412,80 @@ fn region_write_set(ops: &[Operator<'_>], start: usize, end: usize) -> Vec<u32> 
         }
     }
     written
+}
+
+/// Where control can leave a region that is not interpreted, other than by
+/// falling through its `end`.
+#[derive(Default)]
+struct RegionEscapes {
+    /// Labels branched to, as depths counted from outside the region
+    /// (0 = the innermost enclosing one, past the last = the function).
+    depths: BTreeSet<u32>,
+    /// The region can return from the function.
+    returns: bool,
+    /// The region holds a branching operator whose targets are not read here
+    /// (`br_on_*`, exception and stack-switching operators). Any enclosing
+    /// label may be reached.
+    unknown: bool,
+}
+
+/// Scan the region opened at `ops[opener]` and closed at `ops[end]`.
+fn region_escapes(ops: &[Operator<'_>], opener: usize, end: usize) -> RegionEscapes {
+    let mut out = RegionEscapes {
+        unknown: matches!(
+            ops[opener],
+            Operator::TryTable { .. } | Operator::Try { .. }
+        ),
+        ..RegionEscapes::default()
+    };
+    // How many labels, this region's own included, enclose the current op.
+    let mut nest: u32 = 1;
+    let mut branch = |depth: u32, nest: u32| {
+        if let Some(outer) = depth.checked_sub(nest) {
+            out.depths.insert(outer);
+        }
+    };
+    let mut returns = false;
+    let mut unknown = false;
+    for op in &ops[opener + 1..end] {
+        match op {
+            Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => nest += 1,
+            Operator::TryTable { .. } | Operator::Try { .. } => {
+                nest += 1;
+                unknown = true;
+            }
+            Operator::End | Operator::Delegate { .. } => nest = nest.saturating_sub(1),
+            Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+                branch(*relative_depth, nest);
+            }
+            Operator::BrTable { targets } => {
+                branch(targets.default(), nest);
+                for t in targets.targets() {
+                    match t {
+                        Ok(depth) => branch(depth, nest),
+                        Err(_) => unknown = true,
+                    }
+                }
+            }
+            Operator::Return
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallIndirect { .. }
+            | Operator::ReturnCallRef { .. } => returns = true,
+            Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::BrOnCast { .. }
+            | Operator::BrOnCastFail { .. }
+            | Operator::BrOnCastDescEq { .. }
+            | Operator::BrOnCastDescEqFail { .. }
+            | Operator::Resume { .. }
+            | Operator::ResumeThrow { .. }
+            | Operator::ResumeThrowRef { .. } => unknown = true,
+            _ => {}
+        }
+    }
+    out.returns = returns;
+    out.unknown |= unknown;
+    out
 }
 
 /// FEAT-016 slice-2a: fixpoint iterations at a loop header before we widen,
@@ -5386,6 +5028,36 @@ impl Label {
     }
 }
 
+/// Does `l := src + c` stay in the i32 range? `ctx.locals` already holds the
+/// assigned value, `ctx.octagon` still the relations from before.
+fn add_cannot_wrap(ctx: &FuncCtx, l: u32, src: u32, c: i64) -> bool {
+    let bounds = |v: u32| match ctx.locals.get(v as usize) {
+        Some(AbstractValue::I32Interval(iv)) => Some((iv.lo, iv.hi)),
+        _ => None,
+    };
+    // The interval sum is top exactly when a wrap is possible.
+    if let Some(AbstractValue::I32Interval(iv)) = ctx.locals.get(l as usize)
+        && !interval_is_top(iv)
+    {
+        return true;
+    }
+    // Otherwise another local `v` can bound `src`: `src - v <= d` and `v <= hi`.
+    (0..ctx.locals.len() as u32)
+        .filter(|&v| v != l && v != src)
+        .any(|v| {
+            let Some((lo, hi)) = bounds(v) else {
+                return false;
+            };
+            if c >= 0 {
+                scry_octagon::diff_bound(&ctx.octagon, src, v)
+                    .is_some_and(|d| hi.saturating_add(d).saturating_add(c) <= i32::MAX as i64)
+            } else {
+                scry_octagon::diff_bound(&ctx.octagon, v, src)
+                    .is_some_and(|d| lo.saturating_sub(d).saturating_add(c) >= i32::MIN as i64)
+            }
+        })
+}
+
 /// FEAT-016 slice-2a: a structured-CFG abstract interpreter over the interval
 /// (+ region/taint via interpret_op) domain. Replaces slice-1's write-set
 /// havoc with a real iterate-then-widen fixpoint, so loop-carried locals keep
@@ -5393,6 +5065,8 @@ impl Label {
 /// the per-pass mutable analysis outputs + the structured `block`/`loop`
 /// dataflow.
 struct Interp<'a, 'b> {
+    /// Types of the parameters and of the declared locals.
+    local_tys: (&'a [wasmparser::ValType], &'a [wasmparser::ValType]),
     ops: &'a [Operator<'b>],
     end_at: &'a [Option<usize>],
     func_index: u32,
@@ -5401,6 +5075,11 @@ struct Interp<'a, 'b> {
     depth: u32,
     diagnostics: &'a mut Vec<Diagnostic>,
     call_graph: &'a mut Vec<CallEdge>,
+    /// The function's result types.
+    result_tys: &'a [wasmparser::ValType],
+    /// The join of the results at every early exit seen so far (`return`, or a
+    /// branch to the function's own label). `None` until there is one.
+    exit_results: Option<Vec<AbstractValue>>,
     points: Vec<ProgramPoint>,
     /// FEAT-042: syntactic widening thresholds for this function (its constant
     /// operands, plus 0), used by the loop-header widening to snap a runaway
@@ -5409,6 +5088,29 @@ struct Interp<'a, 'b> {
 }
 
 impl Interp<'_, '_> {
+    /// Join `results` into the function's early-exit results.
+    fn record_exit(&mut self, results: Vec<AbstractValue>) {
+        self.exit_results = Some(match self.exit_results.take() {
+            Some(acc) => join_locals(&acc, &results),
+            None => results,
+        });
+    }
+
+    /// The function's results if it exits with the current operand stack.
+    fn results_on_stack(&self, ctx: &FuncCtx) -> Vec<AbstractValue> {
+        if ctx.degraded {
+            // A region end restores the stack from before the degrade; its
+            // values say nothing about the result.
+            self.top_results()
+        } else {
+            extract_results(self.result_tys, &ctx.operand_stack)
+        }
+    }
+
+    fn top_results(&self) -> Vec<AbstractValue> {
+        self.result_tys.iter().map(|ty| top_for(*ty)).collect()
+    }
+
     /// Interpret `ops[start..end)` over `ctx`, mutating its locals/stack and
     /// recording branches into `labels` (innermost last). `emit` gates
     /// program-point emission — suppressed during a loop's pre-convergence
@@ -5448,7 +5150,7 @@ impl Interp<'_, '_> {
                 } else {
                     // `if`, non-empty block type, or already degraded: the
                     // sound v0.2 fallback (write-set havoc of the region).
-                    self.havoc_region(pc, rend, ctx, emit);
+                    self.havoc_region(pc, rend, ctx, labels, emit);
                     pc = rend + 1;
                     continue;
                 }
@@ -5468,7 +5170,8 @@ impl Interp<'_, '_> {
                 if emit && !ctx.degraded {
                     self.points.push(ProgramPoint {
                         func_index: self.func_index,
-                        pc: pc as u32,
+                        // The state after the `br_if`, where it is not taken.
+                        pc: next as u32 - 1,
                         locals: snapshot_locals(&reduce_locals(&ctx.locals, &ctx.octagon)),
                         operand_stack: snapshot_stack(&ctx.operand_stack),
                         relational: snapshot_relational(&ctx.octagon),
@@ -5491,7 +5194,8 @@ impl Interp<'_, '_> {
                 if emit && !ctx.degraded {
                     self.points.push(ProgramPoint {
                         func_index: self.func_index,
-                        pc: pc as u32,
+                        // The state after the `br_if`, where it is not taken.
+                        pc: next as u32 - 1,
                         locals: snapshot_locals(&reduce_locals(&ctx.locals, &ctx.octagon)),
                         operand_stack: snapshot_stack(&ctx.operand_stack),
                         relational: snapshot_relational(&ctx.octagon),
@@ -5506,9 +5210,11 @@ impl Interp<'_, '_> {
             // ── Branches: contribute to the targeted label ──────────
             match &self.ops[pc] {
                 Operator::Br { relative_depth } => {
-                    // `None` = the branch exits the function; nothing to record.
+                    // `None` = the branch exits the function with its results.
                     if let Some(l) = self.target(labels, *relative_depth) {
                         l.record(&ctx.locals, &ctx.octagon, &ctx.mem, &ctx.poly);
+                    } else {
+                        self.record_exit(self.results_on_stack(ctx));
                     }
                     return Ok(Flow::Diverged);
                 }
@@ -5521,11 +5227,14 @@ impl Interp<'_, '_> {
                     // fall-through below is still modelled.
                     if let Some(l) = self.target(labels, *relative_depth) {
                         l.record(&ctx.locals, &ctx.octagon, &ctx.mem, &ctx.poly);
+                    } else {
+                        self.record_exit(self.results_on_stack(ctx));
                     }
                     pc += 1;
                     continue;
                 }
                 Operator::Return => {
+                    self.record_exit(self.results_on_stack(ctx));
                     return Ok(Flow::Diverged);
                 }
                 Operator::BrTable { .. } => {
@@ -5660,7 +5369,12 @@ impl Interp<'_, '_> {
     /// that was just overwritten would be unsound. All bail-out checks run
     /// before any mutation, so a `None` return leaves `ctx` untouched and the
     /// caller can re-process the ops normally.
-    fn try_guard_brif(&self, pc: usize, ctx: &mut FuncCtx, labels: &mut [Label]) -> Option<usize> {
+    fn try_guard_brif(
+        &mut self,
+        pc: usize,
+        ctx: &mut FuncCtx,
+        labels: &mut [Label],
+    ) -> Option<usize> {
         if ctx.degraded {
             return None;
         }
@@ -5747,6 +5461,10 @@ impl Interp<'_, '_> {
         taken_locals[local as usize] = AbstractValue::I32Interval(taken_iv);
         if let Some(l) = self.target(labels, depth) {
             l.record(&taken_locals, &ctx.octagon, &ctx.mem, &ctx.poly);
+        } else {
+            // The idiom is stack-neutral here (a tee'd value is popped above),
+            // so this is the stack the function exits with.
+            self.record_exit(self.results_on_stack(ctx));
         }
 
         // Not-taken edge (guard false) → fall through.
@@ -5774,7 +5492,7 @@ impl Interp<'_, '_> {
     /// Net operand-stack effect is zero (push A, push B, cmp pops 2/pushes 1,
     /// br_if pops 1), so the stack is left untouched.
     fn try_guard_brif_rel(
-        &self,
+        &mut self,
         pc: usize,
         ctx: &mut FuncCtx,
         labels: &mut [Label],
@@ -5809,11 +5527,21 @@ impl Interp<'_, '_> {
         // that edge exits the function; the not-taken refinement still applies.
         if let Some(l) = self.target(labels, depth) {
             l.record(&ctx.locals, &taken_oct, &ctx.mem, &taken_poly);
+        } else {
+            self.record_exit(self.results_on_stack(ctx));
         }
         // Not-taken edge (guard false) → fall through.
         ctx.octagon = not_taken_oct;
         ctx.poly = not_taken_poly;
         Some(next)
+    }
+
+    /// Relations hold between integers only: a NaN is not equal to its copy.
+    fn is_integer(&self, local: u32) -> bool {
+        use wasmparser::ValType::{I32, I64};
+        let (params, declared) = self.local_tys;
+        let ty = params.iter().chain(declared).nth(local as usize);
+        matches!(ty, Some(I32 | I64))
     }
 
     /// Octagon relational transfer for the op at `pc` (FEAT-016 slice-2b-ii).
@@ -5837,8 +5565,11 @@ impl Interp<'_, '_> {
         let oct = &ctx.octagon;
         ctx.octagon = match classify_store(self.ops, pc) {
             StoreSrc::Const(c) => scry_octagon::assign_const(oct, l, c),
-            StoreSrc::Copy(src) if src < dim => scry_octagon::assign_copy(oct, l, src),
-            StoreSrc::AddConst(src, c) if src < dim => {
+            StoreSrc::Copy(src) if src < dim && self.is_integer(src) => {
+                scry_octagon::assign_copy(oct, l, src)
+            }
+            // Wasm addition wraps, so `l = src + c` holds only without a wrap.
+            StoreSrc::AddConst(src, c) if src < dim && add_cannot_wrap(ctx, l, src, c) => {
                 scry_octagon::assign_add_const(oct, l, src, c)
             }
             _ => scry_octagon::forget(oct, l),
@@ -5889,21 +5620,11 @@ impl Interp<'_, '_> {
             _ => None,
         };
         let forgotten = ctx.poly.project(l);
-        // FEAT-098 (AC#4 instrument): what the gate decided here, recorded
-        // after the match (the `iv` closure borrows `ctx.locals` until then).
-        let mut gate: Option<(WrapGateShape, WrapGateOutcome)> = None;
-        let outcome = |no_wrap: bool| {
-            if no_wrap {
-                WrapGateOutcome::Proven
-            } else {
-                WrapGateOutcome::Unproven
-            }
-        };
         ctx.poly = match classify_poly_store(self.ops, pc) {
             // `l := c` — no arithmetic, the equality is exact.
             PolyStoreSrc::Const(c) => poly_with_equality(forgotten, dim, &[(l, 1)], c),
             // `l := src` — a copy cannot wrap.
-            PolyStoreSrc::Copy(src) if src < dim && src != l => {
+            PolyStoreSrc::Copy(src) if src < dim && src != l && self.is_integer(src) => {
                 poly_with_equality(forgotten, dim, &[(l, 1), (src, -1)], 0)
             }
             // `l := src + c` — equality only under the interval no-wrap proof.
@@ -5911,7 +5632,6 @@ impl Interp<'_, '_> {
                 let no_wrap = iv(src).is_some_and(|s| {
                     !interval_is_top(&scry_interval::i32_add(s, scry_interval::constant_i64(c)))
                 });
-                gate = Some((WrapGateShape::AddConst, outcome(no_wrap)));
                 if no_wrap {
                     poly_with_equality(forgotten, dim, &[(l, 1), (src, -1)], c)
                 } else {
@@ -5925,7 +5645,6 @@ impl Interp<'_, '_> {
                     (Some(x), Some(y)) => !interval_is_top(&scry_interval::i32_add(x, y)),
                     _ => false,
                 };
-                gate = Some((WrapGateShape::AddLocals, outcome(no_wrap)));
                 if no_wrap {
                     poly_with_equality(forgotten, dim, &[(l, 1), (a, -1), (b, -1)], 0)
                 } else {
@@ -5938,31 +5657,16 @@ impl Interp<'_, '_> {
                     (Some(x), Some(y)) => !interval_is_top(&scry_interval::i32_sub(x, y)),
                     _ => false,
                 };
-                gate = Some((WrapGateShape::SubLocals, outcome(no_wrap)));
                 if no_wrap {
                     poly_with_equality(forgotten, dim, &[(l, 1), (a, -1), (b, 1)], 0)
                 } else {
                     forgotten
                 }
             }
-            // Self-referencing two-local shapes (`x := x + y`): projected
-            // without consulting the gate — recorded so the instrument can
-            // tell "unprovable" from "never asked".
-            PolyStoreSrc::AddLocals(a, b) if a < dim && b < dim => {
-                gate = Some((WrapGateShape::AddLocals, WrapGateOutcome::Aliased));
-                forgotten
-            }
-            PolyStoreSrc::SubLocals(a, b) if a < dim && b < dim => {
-                gate = Some((WrapGateShape::SubLocals, WrapGateOutcome::Aliased));
-                forgotten
-            }
-            // Anything else (including the self-referencing `x := x + c`):
+            // Anything else (including the self-referencing `x := x + c` and `x := x + y`):
             // the projection is the whole transfer — the sound default.
             _ => forgotten,
         };
-        if let Some(g) = gate {
-            ctx.wrap_gate.insert(pc as u32, g);
-        }
     }
 
     /// `block`: branches to it land AFTER the block, so the post-block state
@@ -6048,6 +5752,8 @@ impl Interp<'_, '_> {
         // restore this snapshot just before it.
         let saved_outer: Vec<Option<BreakState>> =
             labels.iter().map(|l| l.breaks.clone()).collect();
+        // Same for the results of early exits from inside the loop.
+        let saved_exit_results = self.exit_results.clone();
         let mut header = entry.clone();
         // FEAT-016 slice-2b-ii: the relational octagon rides the fixpoint in
         // LOCKSTEP with the interval locals — joined and widened at the same
@@ -6127,10 +5833,7 @@ impl Interp<'_, '_> {
             iter += 1;
             if iter > self.module_ctx.widening_threshold + WIDENING_ITER_CAP {
                 // Termination safety net: widen every local + relation to ⊤.
-                header = header
-                    .iter()
-                    .map(|_| AbstractValue::I32Interval(domain::top()))
-                    .collect();
+                header = header.iter().map(forgotten).collect();
                 header_oct = scry_octagon::top(header.len() as u32);
                 header_mem = scry_segment::top();
                 header_poly = scry_poly::top(header.len() as u32);
@@ -6182,6 +5885,7 @@ impl Interp<'_, '_> {
         for (label, saved) in labels.iter_mut().zip(saved_outer) {
             label.breaks = saved;
         }
+        self.exit_results = saved_exit_results;
         // Final pass over the converged header WITH emission, to record the
         // fixpoint program points inside the loop body.
         ctx.locals = header.clone();
@@ -6232,8 +5936,17 @@ impl Interp<'_, '_> {
 
     /// Sound fallback for a region we do not model precisely (`if`, non-empty
     /// block type, `br_table`-heavy bodies): slice-1 write-set havoc — widen
-    /// exactly the written locals to ⊤, preserve the rest.
-    fn havoc_region(&mut self, opener: usize, end: usize, ctx: &mut FuncCtx, emit: bool) {
+    /// exactly the written locals to ⊤, preserve the rest. The region still
+    /// takes its parameters from the operand stack and leaves its results there,
+    /// and a branch or return inside it still reaches its target.
+    fn havoc_region(
+        &mut self,
+        opener: usize,
+        end: usize,
+        ctx: &mut FuncCtx,
+        labels: &mut [Label],
+        emit: bool,
+    ) {
         if matches!(self.ops[opener], Operator::If { .. }) {
             let _ = ctx.operand_stack.pop();
         }
@@ -6249,7 +5962,7 @@ impl Interp<'_, '_> {
         //
         // This used to be gated on `!written.is_empty() || region_has_call`. The
         // call half was added correctly (FEAT-043: a void call inside an `if`
-        // must still record, or `resolved_stack_callees` silently under-counts),
+        // must still record),
         // but the gate as a whole let a typed region with an empty write set and
         // no call vanish with NO record of any kind. That is:
         //   * a hole in REQ-017's invariant — maximally conservative, and silent;
@@ -6267,7 +5980,7 @@ impl Interp<'_, '_> {
         });
         for idx in &written {
             if let Some(slot) = ctx.locals.get_mut(*idx as usize) {
-                *slot = AbstractValue::I32Interval(domain::top());
+                *slot = forgotten(slot);
             }
             // The unmodelled region may assign these locals arbitrarily — drop
             // their octagon relations too (sound havoc), FEAT-016 slice-2b-ii.
@@ -6285,31 +5998,75 @@ impl Interp<'_, '_> {
         // call that writes shared linear memory) inside it is unmodelled — forget
         // all tracked memory content (sound: every later load falls back to ⊤).
         ctx.mem = scry_segment::top();
+        // `ctx` now covers every state inside the region: the locals it writes
+        // are ⊤ and the rest never change. So it is also a sound state for each
+        // edge that leaves the region early.
+        let escapes = region_escapes(self.ops, opener, end);
+        if escapes.unknown {
+            for l in labels.iter_mut() {
+                l.record(&ctx.locals, &ctx.octagon, &ctx.mem, &ctx.poly);
+            }
+        }
+        let mut exits = escapes.returns || escapes.unknown;
+        for depth in &escapes.depths {
+            match self.target(labels, *depth) {
+                Some(l) => l.record(&ctx.locals, &ctx.octagon, &ctx.mem, &ctx.poly),
+                None => exits = true,
+            }
+        }
+        if exits {
+            self.record_exit(self.top_results());
+        }
+        // Operand stack: parameters off, results on, as ⊤.
+        let blockty = match &self.ops[opener] {
+            Operator::Block { blockty }
+            | Operator::Loop { blockty }
+            | Operator::If { blockty }
+            | Operator::Try { blockty } => *blockty,
+            Operator::TryTable { try_table } => try_table.ty,
+            _ => wasmparser::BlockType::Empty,
+        };
+        if !ctx.degraded {
+            match blockty {
+                wasmparser::BlockType::Empty => {}
+                wasmparser::BlockType::Type(ty) => ctx.operand_stack.push(top_for(ty)),
+                wasmparser::BlockType::FuncType(idx) => {
+                    if let Some((params, results)) = self.module_ctx.signature_of_type(idx) {
+                        let keep = ctx.operand_stack.len().saturating_sub(params.len());
+                        ctx.operand_stack.truncate(keep);
+                        ctx.operand_stack
+                            .extend(results.iter().map(|ty| top_for(*ty)));
+                    } else {
+                        ctx.scrub_to_top(Gap {
+                            func_index: self.func_index,
+                            pc: opener as u32,
+                            op: op_report_name(&self.ops[opener]),
+                            kind: GapKind::UnsupportedOp,
+                        });
+                    }
+                }
+            }
+        }
         if self.emit_diagnostics {
             self.diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Info,
                 func_index: self.func_index,
                 pc: opener as u32,
                 message: format!(
-                    "{} modelled by write-set havoc (FEAT-016 fallback): {} local(s) widened \
-                     to top, rest preserved",
+                    "the inside of this {} is not analysed: {} local(s) written there are \
+                     forgotten",
                     op_name(&self.ops[opener]),
                     written.len()
                 ),
             });
         }
-        if emit {
+        if emit && !ctx.degraded {
             self.points.push(ProgramPoint {
                 func_index: self.func_index,
                 pc: end as u32,
                 locals: snapshot_locals(&ctx.locals),
-                // FEAT-023: havoc does NOT model the region's operand-stack
-                // effect (a non-empty block type leaves result values our model
-                // never simulated). `ctx.operand_stack` is therefore stale here,
-                // so we emit an EMPTY stack — a vacuous, trivially-sound claim
-                // ("no operand-stack info at this pc") rather than a
-                // precise-looking-but-unsound one. Locals stay meaningful: they
-                // were soundly widened to ⊤ above.
+                // FEAT-023: an EMPTY stack, "no operand-stack info at this pc".
+                // The region's results are ⊤, so there is nothing to report.
                 operand_stack: Vec::new(),
                 relational: snapshot_relational(&ctx.octagon),
                 // havoc reset ctx.mem to ⊤ above, so this is empty (accurate).
@@ -6350,7 +6107,6 @@ fn run_function_body(
     depth: u32,
     emit_gaps: Option<&mut Vec<Gap>>,
     emit_trap_checks: Option<&mut Vec<TrapCheck>>,
-    emit_wrap_gate: Option<&mut Vec<WrapGateSite>>,
 ) -> Result<Vec<AbstractValue>, AnalyzeError> {
     let mut ctx = FuncCtx::new(init_locals);
     let ops = &func.ops;
@@ -6366,11 +6122,23 @@ fn run_function_body(
         depth,
         diagnostics,
         call_graph,
+        local_tys: (&func.params, &func.declared_locals),
+        result_tys: &func.results,
+        exit_results: None,
         points: Vec::new(),
         widen_thresholds,
     };
     let mut labels: Vec<Label> = Vec::new();
-    interp.seq(0, ops.len(), &mut ctx, &mut labels, want_points)?;
+    let flow = interp.seq(0, ops.len(), &mut ctx, &mut labels, want_points)?;
+    // The results are the join over every way out of the body. A body with no
+    // modelled exit (it traps, loops forever or degraded) returns ⊤.
+    if flow == Flow::Fall || ctx.degraded {
+        interp.record_exit(interp.results_on_stack(&ctx));
+    }
+    let results = interp
+        .exit_results
+        .take()
+        .unwrap_or_else(|| interp.top_results());
     if let Some(out) = emit_points {
         out.extend(interp.points);
     }
@@ -6380,20 +6148,7 @@ fn run_function_body(
     if let Some(t) = emit_trap_checks {
         t.append(&mut ctx.trap_checks);
     }
-    if let Some(w) = emit_wrap_gate {
-        // BTreeMap iteration is pc-ascending, so per-function output is sorted.
-        w.extend(
-            ctx.wrap_gate
-                .iter()
-                .map(|(&pc, &(shape, outcome))| WrapGateSite {
-                    func_index: func.abs_index,
-                    pc,
-                    shape,
-                    outcome,
-                }),
-        );
-    }
-    Ok(ctx.operand_stack)
+    Ok(results)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -6427,22 +6182,9 @@ fn run_function_body(
 /// precision but never soundness or termination.
 fn build_static_call_graph(
     defined_funcs: &[DefinedFunc<'_>],
-    func_table: &FuncTable,
+    indirect_targets: &IndirectTargets,
     import_func_count: u32,
 ) -> Vec<Vec<usize>> {
-    // All distinct table targets, as defined-function indices.
-    let mut table_targets: Vec<usize> = Vec::new();
-    for slot in &func_table.entries {
-        if let Some(abs) = slot
-            && *abs >= import_func_count
-        {
-            let d = (*abs - import_func_count) as usize;
-            if d < defined_funcs.len() && !table_targets.contains(&d) {
-                table_targets.push(d);
-            }
-        }
-    }
-
     let mut graph: Vec<Vec<usize>> = Vec::with_capacity(defined_funcs.len());
     for func in defined_funcs {
         let mut callees: Vec<usize> = Vec::new();
@@ -6462,10 +6204,23 @@ fn build_static_call_graph(
                         callees.push(d);
                     }
                 }
-                Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
-                    for &t in &table_targets {
-                        if !callees.contains(&t) {
-                            callees.push(t);
+                Operator::CallIndirect { .. }
+                | Operator::ReturnCallIndirect { .. }
+                | Operator::CallRef { .. }
+                | Operator::ReturnCallRef { .. } => {
+                    let (targets, _) = match op {
+                        Operator::CallIndirect { table_index, .. }
+                        | Operator::ReturnCallIndirect { table_index, .. } => {
+                            indirect_targets.of_table(*table_index)
+                        }
+                        _ => indirect_targets.unknown(),
+                    };
+                    for abs in targets {
+                        if let Some(d) = abs.checked_sub(import_func_count)
+                            && (d as usize) < defined_funcs.len()
+                            && !callees.contains(&(d as usize))
+                        {
+                            callees.push(d as usize);
                         }
                     }
                 }
@@ -6496,6 +6251,7 @@ fn build_static_call_graph(
 /// funcref table (with no in-module `call_indirect`) would be wrongly omitted.
 fn compute_reachable_from_exports(
     static_callees: &[Vec<usize>],
+    call_graph: &[CallEdge],
     import_func_count: u32,
     exported_funcs: &[u32],
     start_func: Option<u32>,
@@ -6539,6 +6295,18 @@ fn compute_reachable_from_exports(
                 reachable_defined[c] = true;
                 work.push(c);
             }
+        }
+    }
+    // The graph above has no imports; every call site has an edge that does.
+    for e in call_graph {
+        if let Some(d) = e.caller_func.checked_sub(import_func_count)
+            && reachable_defined[d as usize]
+        {
+            out.extend(
+                e.resolved_targets
+                    .iter()
+                    .filter(|&&t| t < import_func_count),
+            );
         }
     }
     for (d, &r) in reachable_defined.iter().enumerate() {
@@ -6643,336 +6411,6 @@ fn sccs_reverse_topo_order(sccs: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// FEAT-021 slice-1: worst-case shadow-stack bound (DD-016).
-//
-// The shadow stack is the C-style stack Rust/LLVM keep in linear memory via
-// a mutable i32 global (`__stack_pointer`). Each function's prologue subtracts
-// a constant frame from it; the worst-case usage is the deepest weighted path
-// through the call graph. We reuse the FEAT-006/007 call graph + Tarjan SCCs +
-// reverse-topological order: per-function frames are summed callees-first, a
-// recursion SCC is `Unbounded`, and any unrecognised frame / unresolved edge
-// is `Unknown` — never zero (the soundness rule, DD-016 guardrail 1 & 2).
-// ─────────────────────────────────────────────────────────────────────
-
-/// Which global, if any, is the shadow-stack pointer.
-#[derive(Clone, Copy)]
-enum SpGlobal {
-    /// The identified `__stack_pointer` (mutable i32; global 0 by LLVM
-    /// convention, or the unique mutable i32 global).
-    Index(u32),
-    /// No mutable i32 global ⇒ the module has no linear-memory shadow stack ⇒
-    /// every frame is genuinely 0 bytes (sound).
-    NoShadowStack,
-    /// Several mutable i32 globals and none is index 0 ⇒ we cannot reliably
-    /// say which is the SP ⇒ every frame is `Unknown` (sound, imprecise).
-    Ambiguous,
-}
-
-/// Pick the shadow-stack pointer global from the mutable i32 globals.
-fn resolve_sp_global(mutable_i32_globals: &[u32]) -> SpGlobal {
-    if mutable_i32_globals.is_empty() {
-        SpGlobal::NoShadowStack
-    } else if mutable_i32_globals.contains(&0) {
-        SpGlobal::Index(0)
-    } else if mutable_i32_globals.len() == 1 {
-        SpGlobal::Index(mutable_i32_globals[0])
-    } else {
-        SpGlobal::Ambiguous
-    }
-}
-
-/// Worst-case stack `+` (a frame plus its callees): any non-finite operand
-/// makes the sum non-finite (`Unbounded` dominates `Unknown`).
-fn sb_add(a: StackBound, b: StackBound) -> StackBound {
-    match (a, b) {
-        (StackBound::Unbounded, _) | (_, StackBound::Unbounded) => StackBound::Unbounded,
-        (StackBound::Unknown, _) | (_, StackBound::Unknown) => StackBound::Unknown,
-        (StackBound::Bytes(x), StackBound::Bytes(y)) => StackBound::Bytes(x.saturating_add(y)),
-    }
-}
-
-/// Worst-case stack `max` (the deepest of several callee subtrees): same
-/// non-finite domination as [`sb_add`].
-fn sb_max(a: StackBound, b: StackBound) -> StackBound {
-    match (a, b) {
-        (StackBound::Unbounded, _) | (_, StackBound::Unbounded) => StackBound::Unbounded,
-        (StackBound::Unknown, _) | (_, StackBound::Unknown) => StackBound::Unknown,
-        (StackBound::Bytes(x), StackBound::Bytes(y)) => StackBound::Bytes(x.max(y)),
-    }
-}
-
-/// Detect one function's shadow-stack frame by recognising the standard
-/// prologue `global.get SP; i32.const F; i32.sub`. Returns `Bytes(F)` only for
-/// a function whose SOLE stack-growing operation is that single constant
-/// decrement; `Bytes(0)` for a leaf that never touches SP; and `Unknown` for
-/// everything else — a non-constant / negative frame, MORE THAN ONE decrement
-/// (stacked frames), ANY DYNAMIC decrement (`alloca`, even alongside a
-/// recognised constant frame), or SP written with no recognised decrement.
-///
-/// Per DD-016 guardrail 1 this is conservatively the function's MAX live frame:
-/// every SP decrement (constant OR dynamic) is counted, and any unrecognised /
-/// extra one forces `Unknown` — so a frame is NEVER under-counted (the
-/// soundness premise the Rocq `sb_postfixpoint` / `sframe` upper-bound relies
-/// on). A `global.get SP` that is NOT followed by a subtract (e.g. the `add`
-/// epilogue, or a read for comparison) does not grow the stack and is ignored.
-fn detect_frame(ops: &[Operator<'_>], sp: SpGlobal) -> StackBound {
-    let g = match sp {
-        SpGlobal::NoShadowStack => return StackBound::Bytes(0),
-        SpGlobal::Ambiguous => return StackBound::Unknown,
-        SpGlobal::Index(g) => g,
-    };
-    // FEAT-043 soundness (clean-room #6): `detect_frame` is otherwise
-    // control-flow-INSENSITIVE — it counts each prologue shape once. A
-    // constant SP decrement that lives INSIDE a `loop` body and is NOT
-    // restored within the same iteration leaks `frame` bytes on every
-    // back-edge, so the live frame is `frame × trip_count` — unbounded from a
-    // bound that cannot prove the trip count. Detect any loop whose body has a
-    // NET-NEGATIVE constant SP delta (more subtracted than added within the
-    // loop) and report `Unbounded`, never the single-iteration `frame`.
-    if loop_leaks_stack(ops, g) {
-        return StackBound::Unbounded;
-    }
-    let mut const_decr: u32 = 0;
-    let mut dyn_decr: u32 = 0;
-    let mut frame: u64 = 0;
-    let mut bad = false;
-    let mut sp_written = false;
-    for (i, op) in ops.iter().enumerate() {
-        if let Operator::GlobalSet { global_index } = op
-            && *global_index == g
-        {
-            sp_written = true;
-        }
-        // A stack-GROWING op is `global.get SP` whose value flows into an
-        // `i32.sub` (SP := SP - x). Recognise the constant-frame shape and,
-        // crucially, ALSO any dynamic shape — an unrecognised subtrahend must
-        // not be silently skipped.
-        if let Operator::GlobalGet { global_index } = op
-            && *global_index == g
-        {
-            match (ops.get(i + 1), ops.get(i + 2)) {
-                // global.get SP; i32.const F; i32.sub  — the recognised frame.
-                (Some(Operator::I32Const { value }), Some(Operator::I32Sub)) => {
-                    const_decr = const_decr.saturating_add(1);
-                    if *value >= 0 {
-                        frame = *value as u64;
-                    } else {
-                        bad = true;
-                    }
-                }
-                // global.get SP; i32.sub  — SP minus a stack value (dynamic).
-                (Some(Operator::I32Sub), _) => dyn_decr = dyn_decr.saturating_add(1),
-                // global.get SP; <non-const>; i32.sub  — dynamic alloca.
-                (_, Some(Operator::I32Sub)) => dyn_decr = dyn_decr.saturating_add(1),
-                _ => {}
-            }
-        }
-    }
-    if bad || const_decr > 1 || dyn_decr > 0 {
-        StackBound::Unknown
-    } else if const_decr == 1 {
-        StackBound::Bytes(frame)
-    } else if sp_written {
-        StackBound::Unknown
-    } else {
-        StackBound::Bytes(0)
-    }
-}
-
-/// FEAT-043 soundness (clean-room #6): true if ANY `loop` body has a
-/// net-negative CONSTANT shadow-stack-pointer delta — i.e. one iteration
-/// subtracts more from SP (`global.get g; i32.const F; i32.sub`) than it adds
-/// back (`global.get g; i32.const F; i32.add`). Such a loop drives SP down on
-/// every back-edge, so the worst-case live frame grows with the (statically
-/// unknown) trip count and is unbounded. Nested loops are covered because an
-/// inner decrement also falls inside the outer loop's range, and an inner leak
-/// is itself flagged at the inner loop. Dynamic (non-constant) SP writes are
-/// handled by the caller's `dyn_decr`/`bad` paths; here we only need the
-/// constant arithmetic, since only that path can otherwise yield a finite
-/// `Bytes(frame)`.
-fn loop_leaks_stack(ops: &[Operator<'_>], g: u32) -> bool {
-    let end_map = build_end_map(ops);
-    for (opener, op) in ops.iter().enumerate() {
-        if !matches!(op, Operator::Loop { .. }) {
-            continue;
-        }
-        let Some(end) = end_map[opener] else { continue };
-        let mut delta: i64 = 0;
-        for k in (opener + 1)..end {
-            if !matches!(ops.get(k), Some(Operator::GlobalGet { global_index }) if *global_index == g)
-            {
-                continue;
-            }
-            if let (Some(Operator::I32Const { value }), Some(kind)) =
-                (ops.get(k + 1), ops.get(k + 2))
-                && *value >= 0
-            {
-                match kind {
-                    Operator::I32Sub => delta -= *value as i64,
-                    Operator::I32Add => delta += *value as i64,
-                    _ => {}
-                }
-            }
-        }
-        if delta < 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Compute the module's worst-case shadow-stack usage (FEAT-021 slice-1):
-/// per-function frame, then `max_stack(f) = frame(f) + max over callees`,
-/// folded callees-first over the call-graph reverse-topological order;
-/// recursion SCCs are `Unbounded`. The overall bound is the max over all
-/// functions (any may be an entry point — sound).
-/// FEAT-043 (DD-016 slice-3): the per-defined-function callee set used to WEIGHT
-/// the worst-case shadow-stack longest-path — tightened to the RESOLVED
-/// `call_indirect` target set (FEAT-006's index-interval resolution) instead of
-/// the whole table, for functions scry interpreted COMPLETELY (no FEAT-040 gap).
-///
-/// Soundness: a gap-free function was fully interpreted, so every call it makes
-/// is in `call_graph` (havoc_region records a gap whenever it skips a region
-/// containing a call — FEAT-040, so the no-gap ⟹ complete-call_graph invariant
-/// holds), and each edge's `resolved_targets` is a sound superset of the
-/// MATERIALIZED-table targets — equal to the whole-table set when the index is
-/// unconstrained. A function WITH a gap (it degraded, or a control region with a
-/// call/write was havocked) falls back to the conservative whole-table
-/// `static_callees`. Recursion detection + the topo order stay on
-/// `static_callees` (conservative) — this only tightens the WEIGHTING.
-///
-/// KNOWN LIMITATION (pre-existing, shared with `static_callees`/reachability,
-/// NOT introduced here): scry's static table model (`FuncTable.entries`) holds
-/// only ACTIVE-segment functions, so a `call_indirect` against a table populated
-/// by a passive/declared element segment under-reports its targets in BOTH
-/// graphs — a FEAT-036-class gap tracked separately. FEAT-043 is no less sound
-/// than the prior whole-table weighting on that case.
-fn resolved_stack_callees(
-    n: usize,
-    static_callees: &[Vec<usize>],
-    call_graph: &[CallEdge],
-    gaps: &[Gap],
-    import_func_count: u32,
-) -> Vec<Vec<usize>> {
-    let to_defined = |abs: u32| -> Option<usize> {
-        if abs >= import_func_count {
-            let d = (abs - import_func_count) as usize;
-            (d < n).then_some(d)
-        } else {
-            None // imports are out of the (guest) shadow-stack graph
-        }
-    };
-    let mut gapped = alloc::vec![false; n];
-    for g in gaps {
-        if let Some(d) = to_defined(g.func_index) {
-            gapped[d] = true;
-        }
-    }
-    let mut resolved: Vec<alloc::collections::BTreeSet<usize>> =
-        alloc::vec![alloc::collections::BTreeSet::new(); n];
-    for e in call_graph {
-        let Some(f) = to_defined(e.caller_func) else {
-            continue;
-        };
-        if gapped[f] {
-            continue;
-        }
-        for &t in &e.resolved_targets {
-            if let Some(d) = to_defined(t) {
-                resolved[f].insert(d);
-            }
-        }
-    }
-    (0..n)
-        .map(|f| {
-            if gapped[f] {
-                static_callees.get(f).cloned().unwrap_or_default()
-            } else {
-                resolved[f].iter().copied().collect()
-            }
-        })
-        .collect()
-}
-
-fn compute_stack_usage(
-    defined_funcs: &[DefinedFunc<'_>],
-    stack_callees: &[Vec<usize>],
-    reverse_topo: &[usize],
-    recursive_flags: &[bool],
-    sp: SpGlobal,
-    table0_contents_known: bool,
-) -> StackUsage {
-    let n = defined_funcs.len();
-    let frames: Vec<StackBound> = defined_funcs
-        .iter()
-        .map(|f| detect_frame(&f.ops, sp))
-        .collect();
-    // FEAT-043 soundness: a function whose indirect dispatch scry CANNOT
-    // ENUMERATE calls a target neither the resolved nor the whole-table graph
-    // covers, so its stack contribution is UNKNOWN — not a false finite bound:
-    //   * `call_ref` / `return_call_ref` — an arbitrary funcref;
-    //   * `call_indirect` / `return_call_indirect` against a table scry does not
-    //     model (`table_index != 0`), or against table 0 whose contents are not
-    //     fully known (passive/declared elem, non-constant offsets) — then
-    //     `resolve_range` under-reports and the whole-table fallback is empty.
-    // A `call_indirect` against a FULLY-KNOWN table 0 is enumerable (resolved /
-    // whole-table) and stays finite. (Clean-room: multi-table + passive-elem.)
-    let has_unresolvable_call: Vec<bool> = defined_funcs
-        .iter()
-        .map(|f| {
-            f.ops.iter().any(|op| match op {
-                Operator::CallRef { .. } | Operator::ReturnCallRef { .. } => true,
-                Operator::CallIndirect { table_index, .. }
-                | Operator::ReturnCallIndirect { table_index, .. } => {
-                    *table_index != 0 || !table0_contents_known
-                }
-                _ => false,
-            })
-        })
-        .collect();
-    let mut max_stack: Vec<StackBound> = alloc::vec![StackBound::Bytes(0); n];
-    for &f in reverse_topo {
-        if f >= n {
-            continue;
-        }
-        if recursive_flags[f] {
-            max_stack[f] = StackBound::Unbounded;
-            continue;
-        }
-        if has_unresolvable_call[f] {
-            max_stack[f] = StackBound::Unknown;
-            continue;
-        }
-        let mut callee = StackBound::Bytes(0);
-        for &c in &stack_callees[f] {
-            if c < n {
-                callee = sb_max(callee, max_stack[c]);
-            }
-        }
-        max_stack[f] = sb_add(frames[f], callee);
-    }
-    let functions: Vec<FunctionStack> = (0..n)
-        .map(|i| FunctionStack {
-            func_index: defined_funcs[i].abs_index,
-            frame: frames[i],
-            max_stack: max_stack[i],
-        })
-        .collect();
-    let overall = max_stack
-        .iter()
-        .fold(StackBound::Bytes(0), |acc, &b| sb_max(acc, b));
-    let sp_global = match sp {
-        SpGlobal::Index(g) => Some(g),
-        _ => None,
-    };
-    StackUsage {
-        sp_global,
-        functions,
-        max_stack_bytes: overall,
-    }
-}
-
 /// Mark every function in a non-trivial SCC (size > 1, or a single
 /// node with a self-edge) as recursive. Recursive functions use the
 /// context-insensitive `top`-summary and are never re-evaluated
@@ -6992,19 +6430,6 @@ fn recursive_flags_from_sccs(sccs: &[Vec<usize>], graph: &[Vec<usize>], n: usize
         }
     }
     recursive
-}
-
-/// Initial abstract value for a Wasm parameter of the given value
-/// type. We don't know the caller's argument, so it's top in the
-/// matching domain (intervals for i32/i64, Unknown for everything
-/// else).
-fn initial_abstract_for(ty: wasmparser::ValType) -> AbstractValue {
-    match ty {
-        wasmparser::ValType::I32 | wasmparser::ValType::I64 => {
-            AbstractValue::I32Interval(domain::top())
-        }
-        _ => AbstractValue::Unknown,
-    }
 }
 
 /// Initial abstract value for a declared local (Wasm zero-init).
@@ -7036,7 +6461,13 @@ fn interpret_op(
     depth: u32,
     divisor_from_nonzero_local: bool,
 ) -> Result<StepOutcome, AnalyzeError> {
-    let default_region = module_ctx.default_region;
+    let region_of = |memarg: &wasmparser::MemArg| {
+        if memarg.target == MemArgTarget::Memory(0) {
+            module_ctx.default_region
+        } else {
+            &UNKNOWN_REGION
+        }
+    };
     if ctx.degraded {
         // Once degraded, we still need to scan through to keep the
         // operator iterator advancing — but we don't update state.
@@ -7197,55 +6628,55 @@ fn interpret_op(
                 .push(AbstractValue::I32Interval(Interval { lo: 0, hi: 1 }));
         }
         // ── v0.3 region-aware memory ops (FEAT-005) ──────────────
-        Operator::I32Load { memarg } => {
+        Operator::I32Load { memarg } if matches!(memarg.target, MemArgTarget::Memory(_)) => {
             handle_memory_load(
                 ctx,
                 func_index,
                 pc,
                 emit_diagnostics,
                 diagnostics,
-                default_region,
+                region_of(memarg),
                 memarg.offset,
                 4,
                 /*pushed_kind=*/ MemValKind::I32,
                 "i32.load",
             )?;
         }
-        Operator::I64Load { memarg } => {
+        Operator::I64Load { memarg } if matches!(memarg.target, MemArgTarget::Memory(_)) => {
             handle_memory_load(
                 ctx,
                 func_index,
                 pc,
                 emit_diagnostics,
                 diagnostics,
-                default_region,
+                region_of(memarg),
                 memarg.offset,
                 8,
                 MemValKind::I64,
                 "i64.load",
             )?;
         }
-        Operator::I32Store { memarg } => {
+        Operator::I32Store { memarg } if matches!(memarg.target, MemArgTarget::Memory(_)) => {
             handle_memory_store(
                 ctx,
                 func_index,
                 pc,
                 emit_diagnostics,
                 diagnostics,
-                default_region,
+                region_of(memarg),
                 memarg.offset,
                 4,
                 "i32.store",
             )?;
         }
-        Operator::I64Store { memarg } => {
+        Operator::I64Store { memarg } if matches!(memarg.target, MemArgTarget::Memory(_)) => {
             handle_memory_store(
                 ctx,
                 func_index,
                 pc,
                 emit_diagnostics,
                 diagnostics,
-                default_region,
+                region_of(memarg),
                 memarg.offset,
                 8,
                 "i64.store",
@@ -7281,8 +6712,6 @@ fn interpret_op(
                 ctx,
                 func_index,
                 pc,
-                emit_diagnostics,
-                diagnostics,
                 module_ctx,
                 call_graph,
                 *type_index,
@@ -7306,16 +6735,17 @@ fn interpret_op(
             // result is in `[-1, max]`. Does NOT degrade locals (a grow mutates
             // linear memory, not locals). ⊤ for an unmodelled memidx/memory.
             let _ = ctx.operand_stack.pop();
-            let value = if *mem == 0 && module_ctx.memory_count == 1 {
-                let hi = mem_page_ceiling(module_ctx);
-                if module_ctx.memory_is_64 {
-                    AbstractValue::I64Interval(Interval { lo: -1, hi })
+            let value =
+                if *mem == 0 && module_ctx.memory_count == 1 && !module_ctx.memory_custom_page {
+                    let hi = mem_page_ceiling(module_ctx);
+                    if module_ctx.memory_is_64 {
+                        AbstractValue::I64Interval(Interval { lo: -1, hi })
+                    } else {
+                        AbstractValue::I32Interval(Interval { lo: -1, hi })
+                    }
                 } else {
-                    AbstractValue::I32Interval(Interval { lo: -1, hi })
-                }
-            } else {
-                AbstractValue::Unknown
-            };
+                    AbstractValue::Unknown
+                };
             ctx.operand_stack.push(value);
         }
         Operator::GlobalGet { .. } => {
@@ -7404,7 +6834,7 @@ fn interpret_op(
                         // known here, the Debug-variant fallback already
                         // existed, and the GAP record was already using it —
                         // so the two surfaces disagreed about the same event.
-                        "unsupported operator at v0.2 AC#1: {} — locals degraded to top",
+                        "operator outside scry's modelled set: {} — locals degraded to top",
                         op_report_name(other)
                     ),
                 });
@@ -7847,7 +7277,7 @@ fn handle_memory_load(
                 func_index,
                 pc,
                 message: format!(
-                    "{op_label} on non-i32-shaped address operand — locals degraded to top"
+                    "{op_label} at an address scry has no value for — locals degraded to top"
                 ),
             });
         }
@@ -7868,11 +7298,7 @@ fn handle_memory_load(
         return Ok(());
     };
 
-    // Apply the static memarg offset via the wasm-lattice's
-    // interval add (dogfooded per DD-008). Result lives in the
-    // same i64 space we use for intervals.
-    let offset_iv = domain::constant_i32(static_offset as i32);
-    let effective = domain::i32_add(addr_iv, offset_iv);
+    let effective = effective_address(addr_iv, static_offset);
 
     // Synthesise a region pointer for the access and check
     // bounds. The region-id is derived from the (singleton) base
@@ -7900,35 +7326,6 @@ fn handle_memory_load(
         },
     });
 
-    if in_bounds {
-        if emit_diagnostics {
-            diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Info,
-                func_index,
-                pc,
-                message: format!(
-                    "{op_label} bounds-check elision safe at pc={pc}: access \
-                     [{}, {}) fits in default region of {} bytes",
-                    effective.lo,
-                    effective.hi.saturating_add(width as i64),
-                    default_region.size_bytes,
-                ),
-            });
-        }
-    } else if emit_diagnostics {
-        diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Warning,
-            func_index,
-            pc,
-            message: format!(
-                "{op_label} at offset interval [{}, {}] cannot be proven \
-                 in-region — bounds-check elision unsafe (default region \
-                 size = {} bytes, load width = {})",
-                effective.lo, effective.hi, default_region.size_bytes, width,
-            ),
-        });
-    }
-
     // FEAT-058: for a SINGLETON, in-bounds i32 (4-byte) address, return the
     // tracked segment content — the store→load round-trip that lifts the ⊤
     // cliff. Any other case (non-singleton address, i64/wider width, or an
@@ -7936,7 +7333,12 @@ fn handle_memory_load(
     // before (the i32-content scope; type-punning stays sound because every
     // store invalidates the overlapping byte window — see handle_memory_store).
     let loaded = match pushed_kind {
-        MemValKind::I32 if in_bounds && width == 4 && effective.lo == effective.hi => {
+        MemValKind::I32
+            if in_bounds
+                && default_region.track_content
+                && width == 4
+                && effective.lo == effective.hi =>
+        {
             AbstractValue::I32Interval(ctx.mem.load(effective.lo))
         }
         MemValKind::I32 => AbstractValue::I32Interval(domain::top()),
@@ -7955,8 +7357,8 @@ const MEM_MAX_ACCESS_WIDTH: i64 = 8;
 
 /// Handle a v0.3 region-aware store (`i32.store` / `i64.store`).
 /// Pops the value (top of stack) then the address (below). On
-/// recognised address shape, emits the same Info/Warning
-/// diagnostics as the load path; v0.3 doesn't model per-region
+/// recognised address shape, records the same verdict as the
+/// load path; v0.3 doesn't model per-region
 /// content so the stored value is dropped on the floor (sound
 /// over-approximation: any subsequent load returns `top`
 /// anyway). Non-i32-shaped address → v0.2 fallback.
@@ -7991,7 +7393,7 @@ fn handle_memory_store(
                 func_index,
                 pc,
                 message: format!(
-                    "{op_label} on non-i32-shaped address operand — locals degraded to top"
+                    "{op_label} at an address scry has no value for — locals degraded to top"
                 ),
             });
         }
@@ -8012,8 +7414,7 @@ fn handle_memory_store(
         return Ok(());
     };
 
-    let offset_iv = domain::constant_i32(static_offset as i32);
-    let effective = domain::i32_add(addr_iv, offset_iv);
+    let effective = effective_address(addr_iv, static_offset);
     // Synthesise the region pointer + check bounds. v0.3 doesn't
     // need the region for anything past this diagnostic, but the
     // dogfooded call exercises the WIT path (DD-008) and keeps
@@ -8039,34 +7440,6 @@ fn handle_memory_store(
         },
     });
 
-    if in_bounds {
-        if emit_diagnostics {
-            diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Info,
-                func_index,
-                pc,
-                message: format!(
-                    "{op_label} bounds-check elision safe at pc={pc}: access \
-                     [{}, {}) fits in default region of {} bytes",
-                    effective.lo,
-                    effective.hi.saturating_add(width as i64),
-                    default_region.size_bytes,
-                ),
-            });
-        }
-    } else if emit_diagnostics {
-        diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Warning,
-            func_index,
-            pc,
-            message: format!(
-                "{op_label} at offset interval [{}, {}] cannot be proven \
-                 in-region — bounds-check elision unsafe (default region \
-                 size = {} bytes, store width = {})",
-                effective.lo, effective.hi, default_region.size_bytes, width,
-            ),
-        });
-    }
     // FEAT-058: update tracked memory content.
     //
     // First INVALIDATE (⊤) every offset whose byte range could overlap this
@@ -8077,12 +7450,17 @@ fn handle_memory_store(
     // following code is unreachable — either way, forgetting content is sound.
     let inval_lo = effective.lo.saturating_sub(MEM_MAX_ACCESS_WIDTH - 1);
     let inval_hi = effective.hi.saturating_add(width as i64);
-    ctx.mem = ctx.mem.weak_store(inval_lo, inval_hi, domain::top());
+    ctx.mem = if default_region.track_content {
+        ctx.mem.weak_store(inval_lo, inval_hi, domain::top())
+    } else {
+        scry_segment::top()
+    };
 
     // Then RECORD precise content only for a singleton, in-bounds i32 (4-byte)
     // store of a plain i32 value (a region-pointer's projected offset interval
     // is NOT the stored bit pattern, so it must not be recorded — unsound).
     if in_bounds
+        && default_region.track_content
         && width == 4
         && effective.lo == effective.hi
         && let AbstractValue::I32Interval(v_iv) = value_v
@@ -8103,16 +7481,9 @@ fn handle_memory_store(
 /// → whole-table over-approximation. Returns the constant as `i64`
 /// so callers can use it as a table slot directly.
 fn const_i32_offset(offset_expr: &wasmparser::ConstExpr<'_>) -> Option<i64> {
-    // `OperatorsReader` is an iterator over `Result<Operator>`; the
-    // first operator of a constant offset expression is the value
-    // (`i32.const N`), followed by the implicit `end`.
-    let first = offset_expr
-        .get_operators_reader()
-        .into_iter()
-        .next()?
-        .ok()?;
-    match first {
-        Operator::I32Const { value } => Some(value as i64),
+    let mut ops = offset_expr.get_operators_reader().into_iter();
+    match (ops.next()?.ok()?, ops.next()?.ok()?) {
+        (Operator::I32Const { value }, Operator::End) => Some(value as i64),
         _ => None,
     }
 }
@@ -8139,7 +7510,7 @@ fn element_items_take_func_ref(items: &wasmparser::ElementItems<'_>) -> Result<b
         wasmparser::ElementItems::Expressions(_, exprs) => {
             for expr in exprs.clone() {
                 let expr = expr.map_err(|e| {
-                    AnalyzeError::InvalidModule(format!("element expression item: {e}"))
+                    AnalyzeError::UnreadableModule(format!("element expression item: {e}"))
                 })?;
                 if const_expr_takes_func_ref(&expr) {
                     return Ok(true);
@@ -8222,14 +7593,12 @@ fn handle_call(
     // summaries are future work. Applies on every path below.
     ctx.mem = scry_segment::top();
     // The call edge is recorded in each branch below, once the argument
-    // values are known (FEAT-036: `arg_ranges`). For a signature-unknown
-    // import the args can't be popped, so the edge carries empty `arg_ranges`.
+    // values are known (FEAT-036: `arg_ranges`).
     //
-    // Resolve the callee's signature. If unknown (import / unrecorded
-    // type), keep v0.4's behaviour: leave the operand stack untouched
-    // (sound for the straight-line core — see `apply_call_stack_effect`
-    // doc), record the edge, emit the diagnostic, done.
-    let Some((param_tys, _result_tys)) = module_ctx.signature_of_func(callee_func_index) else {
+    // Resolve the callee's signature. Without one (a malformed module) the
+    // stack effect is unknown, and a stack left as it was would pass a stale
+    // value off as the call's result: record the edge and degrade.
+    let Some((param_tys, result_tys)) = module_ctx.signature_of_func(callee_func_index) else {
         call_graph.push(CallEdge {
             caller_func: func_index,
             pc,
@@ -8240,15 +7609,21 @@ fn handle_call(
         });
         if emit_diagnostics {
             diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Info,
+                severity: DiagnosticSeverity::UnsoundnessFallback,
                 func_index,
                 pc,
                 message: format!(
-                    "call resolved to 1 target (func {callee_func_index}, signature unknown — \
-                     import?); direct call edge recorded (sound)"
+                    "call to func {callee_func_index}, whose signature is unknown — locals \
+                     degraded to top"
                 ),
             });
         }
+        ctx.scrub_to_top(Gap {
+            func_index,
+            pc,
+            op: "call".to_string(),
+            kind: GapKind::UnsupportedOp,
+        });
         return Ok(());
     };
     let param_count = param_tys.len();
@@ -8278,7 +7653,7 @@ fn handle_call(
         && depth < REEVAL_MAX_DEPTH
         && args.iter().any(is_more_precise_than_top);
 
-    let (results, how): (Vec<AbstractValue>, &str) = if reeval_eligible {
+    let results: Vec<AbstractValue> = if reeval_eligible {
         // Re-run the callee's fixpoint with the concrete arg intervals.
         // `callee` is Some because a context-sensitive summary is only
         // assigned to a defined function.
@@ -8286,7 +7661,7 @@ fn handle_call(
         let init_locals = arg_bound_locals(callee, &args);
         let mut sink_diags: Vec<Diagnostic> = Vec::new();
         let mut sink_edges: Vec<CallEdge> = Vec::new();
-        let final_stack = run_function_body(
+        run_function_body(
             callee,
             init_locals,
             module_ctx,
@@ -8297,47 +7672,20 @@ fn handle_call(
             depth.saturating_add(1),
             /*emit_gaps=*/ None,
             /*emit_trap_checks=*/ None,
-            /*emit_wrap_gate=*/ None,
-        )?;
-        (
-            extract_results(&callee.results, &final_stack),
-            "context-sensitive re-eval",
-        )
+        )?
     } else if let Some(s) = summary {
         // Context-insensitive `top`-input summary.
-        (
-            s.result_summary.iter().map(clone_value).collect(),
-            if s.recursive {
-                "context-insensitive summary (recursive callee)"
-            } else {
-                "context-insensitive summary"
-            },
-        )
+        s.result_summary.iter().map(clone_value).collect()
     } else {
-        // No summary at all (shouldn't happen for a defined function,
-        // but be defensive): pessimistic `top` per result.
-        let callee_results = callee.map(|c| c.results.clone()).unwrap_or_default();
-        (
-            callee_results.iter().map(|ty| top_for(*ty)).collect(),
-            "pessimistic top (no summary)",
-        )
+        // An import, or a callee not summarised yet (recursion): `top` per
+        // declared result.
+        result_tys.iter().map(|ty| top_for(*ty)).collect()
     };
 
     for v in &results {
         ctx.operand_stack.push(clone_value(v));
     }
 
-    if emit_diagnostics {
-        diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Info,
-            func_index,
-            pc,
-            message: format!(
-                "call resolved to 1 target (func {callee_func_index}); direct call edge \
-                 recorded (sound); result via {how}"
-            ),
-        });
-    }
     Ok(())
 }
 
@@ -8359,9 +7707,8 @@ fn is_more_precise_than_top(v: &AbstractValue) -> bool {
 /// stack abstract index value, intersect its interval with the
 /// table bounds `[0, table-len)`, and resolve the target set to
 /// every table entry in the resulting range. Emits a sound
-/// call-graph edge (`Info` naming the resolved count; `Warning`
-/// when the index is unconstrained and the edge covers the whole
-/// table). Never emits `UnsoundnessFallback`; never scrubs locals.
+/// call-graph edge, or one tagged `UnsoundFallback` when the table's
+/// contents are not known ([`why_targets_unknown`] says why). Never scrubs locals.
 /// Models the callee's stack effect pessimistically (the index was
 /// already popped; then pop the type's params, push `top` per
 /// result).
@@ -8370,8 +7717,6 @@ fn handle_call_indirect(
     ctx: &mut FuncCtx,
     func_index: u32,
     pc: u32,
-    emit_diagnostics: bool,
-    diagnostics: &mut Vec<Diagnostic>,
     module_ctx: &ModuleCtx<'_>,
     call_graph: &mut Vec<CallEdge>,
     type_index: u32,
@@ -8394,12 +7739,9 @@ fn handle_call_indirect(
     // the table contents are not fully known) — in which case we
     // over-approximate to the whole table (sound, imprecise) and
     // emit a Warning.
-    let (lo, hi, unconstrained) = if table_index != 0 || table_len == 0 {
-        // We only model table 0. A call_indirect against another
-        // table (or with no table present) resolves to the empty
-        // set — sound (there are no entries we can name). Treat as
-        // "constrained to empty".
-        (0u64, 0u64, false)
+    let modelled = table_index == 0 && table.contents_known;
+    let (lo, hi, unconstrained) = if !modelled || table_len == 0 {
+        (0u64, 0u64, !modelled)
     } else if let Some(iv) = index_iv {
         // Clamp [iv.lo, iv.hi] to [0, table_len). The interval lives
         // in i64 space (sound per FEAT-001 AC#1).
@@ -8414,14 +7756,12 @@ fn handle_call_indirect(
                 ctx,
                 func_index,
                 pc,
-                emit_diagnostics,
-                diagnostics,
                 module_ctx,
                 call_graph,
                 type_index,
                 Vec::new(),
+                SoundnessTag::Sound,
                 false,
-                table_len,
             );
         } else {
             (iv.hi as u64).min(table_len.saturating_sub(1))
@@ -8432,37 +7772,37 @@ fn handle_call_indirect(
         // segments etc.).
         let spans_table =
             interval_is_top(&iv) || (clamp_lo == 0 && clamp_hi >= table_len.saturating_sub(1));
-        let unconstrained = spans_table || !table.contents_known;
-        (clamp_lo, clamp_hi, unconstrained)
+        (clamp_lo, clamp_hi, spans_table)
     } else {
         // Index abstract value wasn't an i32 interval (i64/unknown):
         // over-approximate to the whole table.
         (0u64, table_len.saturating_sub(1), true)
     };
 
-    let targets = if table_index != 0 || table_len == 0 {
-        Vec::new()
+    let (targets, soundness) = if !modelled {
+        // The table can hold functions no element segment names.
+        module_ctx.indirect_targets.unknown()
+    } else if table_len == 0 {
+        (Vec::new(), SoundnessTag::Sound)
     } else {
-        table.resolve_range(lo, hi)
+        (table.resolve_range(lo, hi), SoundnessTag::Sound)
     };
 
     emit_call_indirect_edge(
         ctx,
         func_index,
         pc,
-        emit_diagnostics,
-        diagnostics,
         module_ctx,
         call_graph,
         type_index,
         targets,
+        soundness,
         unconstrained,
-        table_len,
     );
 }
 
-/// Shared tail of `handle_call_indirect`: record the resolved edge,
-/// emit the Info/Warning diagnostic, and apply the pessimistic
+/// Shared tail of `handle_call_indirect`: record the resolved edge
+/// and apply the pessimistic
 /// stack effect for the call type. Factored out so the early-return
 /// (all-negative index) path and the normal path share one body.
 #[allow(clippy::too_many_arguments)]
@@ -8470,16 +7810,13 @@ fn emit_call_indirect_edge(
     ctx: &mut FuncCtx,
     func_index: u32,
     pc: u32,
-    emit_diagnostics: bool,
-    diagnostics: &mut Vec<Diagnostic>,
     module_ctx: &ModuleCtx<'_>,
     call_graph: &mut Vec<CallEdge>,
     type_index: u32,
     targets: Vec<u32>,
+    soundness: SoundnessTag,
     unconstrained: bool,
-    table_len: u64,
 ) {
-    let target_count = targets.len();
     // Keep a copy of the resolved targets for the FEAT-007 summary
     // join below; the `CallEdge` takes ownership of `targets`.
     let resolved_targets = targets.clone();
@@ -8488,39 +7825,12 @@ fn emit_call_indirect_edge(
         pc,
         indirect: true,
         resolved_targets: targets,
-        // Both the precise and the whole-table over-approximation
-        // are sound; an over-approximation is still sound (it never
-        // drops a concretely reachable target).
-        soundness: SoundnessTag::Sound,
+        soundness,
         // FEAT-036: indirect-call arguments are not harvested (and any
         // indirectly-reachable callee is forced to ⊤ params anyway), so leave
         // empty.
         arg_ranges: Vec::new(),
     });
-
-    if emit_diagnostics {
-        if unconstrained {
-            diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Warning,
-                func_index,
-                pc,
-                message: format!(
-                    "call_indirect index unconstrained — {target_count} targets \
-                     (whole-table over-approximation over a {table_len}-entry table; sound)"
-                ),
-            });
-        } else {
-            diagnostics.push(Diagnostic {
-                severity: DiagnosticSeverity::Info,
-                func_index,
-                pc,
-                message: format!(
-                    "call_indirect resolved to {target_count} target(s) \
-                     (sound; type {type_index}, {table_len}-entry table)"
-                ),
-            });
-        }
-    }
 
     // Stack effect (the index operand was already popped by the
     // caller). FEAT-007: if the index is constrained to a known target
@@ -8537,6 +7847,12 @@ fn emit_call_indirect_edge(
         .signature_of_type(type_index)
         .map(|(p, r)| (p.len(), r.clone()));
     let Some((param_count, results)) = sig else {
+        ctx.scrub_to_top(Gap {
+            func_index,
+            pc,
+            op: "call_indirect".to_string(),
+            kind: GapKind::UnsupportedOp,
+        });
         return;
     };
     for _ in 0..param_count {
@@ -8575,18 +7891,20 @@ fn join_target_summaries(
     targets: &[u32],
     results: &[wasmparser::ValType],
 ) -> Option<Vec<AbstractValue>> {
-    let n = results.len();
-    // Seed with the first target's summary, then join the rest.
-    let first = module_ctx.summary_by_abs(*targets.first()?)?;
-    if first.result_summary.len() != n {
+    // A target with other result types traps at the call.
+    let fits = |t: &u32| {
+        module_ctx
+            .signature_of_func(*t)
+            .is_some_and(|(_, tys)| tys.as_slice() == results)
+    };
+    if !targets.iter().all(fits) {
         return None;
     }
+    // Seed with the first target's summary, then join the rest.
+    let first = module_ctx.summary_by_abs(*targets.first()?)?;
     let mut acc: Vec<AbstractValue> = first.result_summary.iter().map(clone_value).collect();
     for &t in &targets[1..] {
         let s = module_ctx.summary_by_abs(t)?;
-        if s.result_summary.len() != n {
-            return None;
-        }
         for (slot, v) in acc.iter_mut().zip(s.result_summary.iter()) {
             *slot = join_abstract(slot, v);
         }
@@ -8716,7 +8034,8 @@ enum TaintEff {
     Else,
     /// `end` — close the innermost control frame, restoring its context.
     End,
-    /// `return` / `unreachable` — stop the walk.
+    /// `return` / `unreachable` — stop the walk at the top level. Inside a
+    /// region other paths go on, so there it degrades.
     Stop,
     /// Anything unmodelled: conservatively raise the whole taint state
     /// to High (sound) and stop precise tracking.
@@ -8867,7 +8186,8 @@ fn run_taint_analysis(
 
     let mut t_stack: Vec<Taint> = Vec::new();
     let mut ctx: domain::Label = domain::label_bottom();
-    let mut frames: Vec<domain::Label> = Vec::new();
+    // The context to restore, and for an `if` the locals of the other arm.
+    let mut frames: Vec<(domain::Label, Option<Vec<Taint>>)> = Vec::new();
     let mut degraded = false;
 
     let mut pc: u32 = 0;
@@ -8876,7 +8196,11 @@ fn run_taint_analysis(
             pc = pc.saturating_add(1);
             continue;
         }
-        match taint_effect(op) {
+        let effect = match taint_effect(op) {
+            TaintEff::Stop if !frames.is_empty() => TaintEff::Scrub,
+            effect => effect,
+        };
+        match effect {
             TaintEff::PushLow => t_stack.push(Taint::low()),
             TaintEff::PushLocal(idx) => {
                 let v = t_locals.get(idx as usize).copied().unwrap_or(Taint {
@@ -8913,19 +8237,28 @@ fn run_taint_analysis(
                 let _ = t_stack.pop();
             }
             TaintEff::Nop => {}
-            TaintEff::OpenBlock => frames.push(ctx),
+            TaintEff::OpenBlock => frames.push((ctx, None)),
             TaintEff::OpenIf => {
                 let cond = t_stack.pop().unwrap_or(Taint {
                     label: domain::label_top(),
                     implicit: false,
                 });
-                frames.push(ctx);
+                frames.push((ctx, Some(t_locals.clone())));
                 ctx = domain::label_join(ctx, cond.label);
             }
-            TaintEff::Else => {}
+            TaintEff::Else => {
+                // Start the other arm from the state before the `if`, and keep
+                // this arm's result for the join at `end`.
+                if let Some((_, Some(other))) = frames.last_mut() {
+                    core::mem::swap(other, &mut t_locals);
+                }
+            }
             TaintEff::End => {
-                if let Some(saved) = frames.pop() {
+                if let Some((saved, other)) = frames.pop() {
                     ctx = saved;
+                    for (a, b) in t_locals.iter_mut().zip(other.into_iter().flatten()) {
+                        *a = taint_join(*a, b);
+                    }
                 }
             }
             TaintEff::Stop => break,
@@ -8986,21 +8319,14 @@ fn run_taint_analysis(
         if let Some(t) = result_taints.get(res_idx as usize)
             && taint_is_high(t.label)
         {
-            let kind = if t.implicit {
-                TaintFindingKind::HighResultImplicit
-            } else {
-                TaintFindingKind::HighResultExplicit
-            };
-            let flow = if t.implicit { "implicit" } else { "explicit" };
             findings.push(TaintFinding {
                 func_index: func.abs_index,
                 pc: exit_pc,
-                kind,
                 source_label: SecurityLabel::High,
                 sink_label: SecurityLabel::Low,
                 message: format!(
-                    "noninterference violation: result {res_idx} of function \
-                         {} is declared Low but carries High via an {flow} flow",
+                    "scry cannot rule out that result {res_idx} of function {} depends on a \
+                     secret parameter",
                     func.abs_index
                 ),
             });
@@ -9009,11 +8335,7 @@ fn run_taint_analysis(
                     severity: DiagnosticSeverity::Warning,
                     func_index: func.abs_index,
                     pc: exit_pc,
-                    message: format!(
-                        "taint: High→Low {flow} flow — result {res_idx} of function {} \
-                             leaks a declared High source (FEAT-009 / AC-007)",
-                        func.abs_index
-                    ),
+                    message: format!("taint: result {res_idx} may depend on a secret parameter"),
                 });
             }
         }
@@ -9125,7 +8447,7 @@ mod tests {
     fn component_input_is_refused_not_analysed_as_empty() {
         let component = b"\0asm\x0d\x00\x01\x00".to_vec();
         match analyze(component, AnalysisConfig::default()) {
-            Err(AnalyzeError::InvalidModule(m)) => assert!(m.contains("component"), "{m}"),
+            Err(AnalyzeError::UnreadableModule(m)) => assert!(m.contains("component"), "{m}"),
             other => panic!("a component must be refused, got {other:?}"),
         }
         let core = b"\0asm\x01\x00\x00\x00".to_vec();
@@ -9172,18 +8494,16 @@ mod tests {
             provenance: None,
             taint_findings: alloc::vec![],
             stack_usage: StackUsage {
-                sp_global: None,
                 functions: alloc::vec![],
-                max_stack_bytes: StackBound::Bytes(0),
+                max_stack_bytes: StackBound::Unknown,
+                reason: NO_STACK_FIGURES.to_string(),
             },
             reachable_from_exports: alloc::vec![],
             function_meta: alloc::vec![],
-            verified_premises: FusionPremises::default(),
             bit_facts: alloc::vec![],
             gaps: alloc::vec![],
             pentagon_facts: alloc::vec![],
             trap_checks: alloc::vec![],
-            wrap_gate_sites: alloc::vec![],
             float_facts: alloc::vec![],
             handle_findings: alloc::vec![],
             advisories: alloc::vec![],
@@ -9478,77 +8798,11 @@ mod tests {
         );
     }
 
-    /// FEAT-043 (DD-016 slice-3): the stack longest-path weights a
-    /// `call_indirect` by its RESOLVED target (a constant index → one table
-    /// entry), not the whole table. The entry (frame 8) calls table[0]=$small
-    /// (frame 16), so its bound is 8+16=24 — NOT 8+max(16,64)=72 that the
-    /// whole-table over-approximation would give.
-    #[test]
-    fn feat043_indirect_stack_weighted_by_resolved_target() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (table 2 2 funcref) (elem (i32.const 0) 0 1) \
-               (type $t (func)) \
-               (func \
-                 global.get $sp i32.const 16 i32.sub global.set $sp \
-                 global.get $sp i32.const 16 i32.add global.set $sp) \
-               (func \
-                 global.get $sp i32.const 64 i32.sub global.set $sp \
-                 global.get $sp i32.const 64 i32.add global.set $sp) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 8 i32.sub global.set $sp \
-                 i32.const 0 call_indirect (type $t) \
-                 global.get $sp i32.const 8 i32.add global.set $sp))",
-        );
-        let entry = r
-            .stack_usage
-            .functions
-            .iter()
-            .find(|f| f.func_index == 2)
-            .expect("entry function stack record");
-        assert_eq!(
-            entry.max_stack,
-            StackBound::Bytes(24),
-            "entry must be weighted by the RESOLVED target $small (8+16=24), not the \
-             whole-table max (8+64=72); got {:?}",
-            entry.max_stack
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room): a call inside an `if` region
-    /// (write-set EMPTY — a void call) is havocked, so its edge is never in
-    /// call_graph. Without recording a gap for the call-bearing region, the
-    /// function looks gap-free and resolved_stack_callees would drop $big from
-    /// the weighting → under-count (256 instead of 264). The havoc-region gap
-    /// must force the conservative fallback, restoring the sound 264.
-    #[test]
-    fn feat043_call_in_havocked_if_not_dropped() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (func \
-                 global.get $sp i32.const 256 i32.sub global.set $sp \
-                 global.get $sp i32.const 256 i32.add global.set $sp) \
-               (func (export \"entry\") (param i32) \
-                 global.get $sp i32.const 8 i32.sub global.set $sp \
-                 local.get 0 (if (then call 0)) \
-                 global.get $sp i32.const 8 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Bytes(264),
-            "a void call inside an if must still contribute its callee's frame \
-             (8 + 256 = 264, not 256); got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
     /// FEAT-043 SOUNDNESS REGRESSION (clean-room #6): a constant SP decrement
     /// inside a `loop` body with no per-iteration restore leaks `frame` bytes on
     /// FEAT-044 (AC-014): a guard `local.get i; local.get n; i32.lt_u; if`
     /// makes scry record the strict relation `i < n` for the then-region — the
-    /// `index < length` fact OOB-trap detection (FEAT-046) consumes.
+    /// `index < length` fact.
     #[test]
     fn feat044_lt_u_guard_records_index_below_length() {
         let r = analyze_default(
@@ -10059,8 +9313,8 @@ mod tests {
         );
     }
 
-    /// FEAT-059: the advisory engine synthesises all four actionability classes
-    /// from the sound findings, ranked with DefiniteFault first.
+    /// FEAT-059: the advisory engine synthesises the three actionability classes
+    /// from the sound findings, ranked with obligations first.
     #[test]
     fn feat059_synthesizes_ranked_classes() {
         let r = analyze_default(
@@ -10076,7 +9330,8 @@ mod tests {
         );
         use AdvisoryClass::*;
         let has = |c: AdvisoryClass| r.advisories.iter().any(|a| a.class == c);
-        assert!(has(DefiniteFault), "use-after-drop → DefiniteFault");
+        let handle = &r.advisories.iter().find(|a| a.code.ends_with("drop"));
+        assert_eq!(handle.unwrap().class, UnprovenObligation, "a hint only");
         assert!(
             has(UnprovenObligation),
             "unknown divisor → UnprovenObligation"
@@ -10086,8 +9341,7 @@ mod tests {
             has(LeverageableFact),
             "const-divisor div_u → LeverageableFact"
         );
-        // ranked: the first advisory is the proven bug.
-        assert_eq!(r.advisories[0].class, DefiniteFault, "faults rank first");
+        assert_eq!(r.advisories[0].class, UnprovenObligation, "ranked first");
         // every advisory carries a verification oracle.
         assert!(
             r.advisories.iter().all(|a| !a.verification.is_empty()),
@@ -10095,37 +9349,8 @@ mod tests {
         );
     }
 
-    /// FEAT-059 HONESTY INVARIANT: a POTENTIAL-TRAP is only ever an
-    /// UnprovenObligation, NEVER a DefiniteFault — a sound tool must not label an
-    /// unproven obligation a bug. DefiniteFault advisories come only from proven
-    /// faults (handle findings), whose codes are the handle-fault codes.
-    #[test]
-    fn feat059_potential_trap_is_never_a_definite_fault() {
-        let r = analyze_default(
-            "(module (func (export \"f\") (param i32 i32) (result i32) \
-               local.get 0 local.get 1 i32.div_s))",
-        );
-        // there IS a POTENTIAL-TRAP here (unknown divisor)
-        assert!(
-            r.advisories
-                .iter()
-                .any(|a| a.class == AdvisoryClass::UnprovenObligation),
-            "unknown divisor yields an UnprovenObligation"
-        );
-        // and NO advisory calls it a definite fault
-        for a in &r.advisories {
-            if a.class == AdvisoryClass::DefiniteFault {
-                assert!(
-                    a.code == "use-after-drop" || a.code == "double-drop",
-                    "DefiniteFault must be a proven handle fault, not `{}`",
-                    a.code
-                );
-            }
-        }
-    }
-
     /// FEAT-059: a clean module (no faults, no unproven traps, no gaps) yields no
-    /// fault/obligation advisories — guidance is finding-driven, not noise.
+    /// obligation advisories — guidance is finding-driven, not noise.
     #[test]
     fn feat059_clean_module_no_fault_advisories() {
         let r = analyze_default(
@@ -10134,9 +9359,8 @@ mod tests {
         assert!(
             !r.advisories
                 .iter()
-                .any(|a| a.class == AdvisoryClass::DefiniteFault
-                    || a.class == AdvisoryClass::UnprovenObligation),
-            "a clean add-only function raises no fault/obligation advisories: {:?}",
+                .any(|a| a.class == AdvisoryClass::UnprovenObligation),
+            "a clean add-only function raises no obligation advisories: {:?}",
             r.advisories
         );
     }
@@ -10472,289 +9696,6 @@ mod tests {
                 "MUST flag unsigned so consumer knows the reading"
             );
         }
-    }
-
-    /// every back-edge — the live frame is `frame × trip_count`, unbounded.
-    /// detect_frame was control-flow-insensitive and reported the single-
-    /// iteration frame (16) instead of Unbounded.
-    #[test]
-    fn feat043_sp_decrement_in_loop_is_unbounded() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (func (export \"entry\") (local i32) \
-                 i32.const 10 local.set 0 \
-                 (loop \
-                   global.get $sp i32.const 16 i32.sub global.set $sp \
-                   local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0) \
-                 global.get $sp i32.const 160 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unbounded,
-            "an unrestored SP decrement in a loop body must be Unbounded, not a \
-             single-iteration frame; got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 (clean-room #6 control): a loop that allocates AND restores the
-    /// frame within the SAME iteration (net-zero SP delta) does NOT leak — the
-    /// peak live frame is one iteration's worth, so the finite `Bytes(frame)`
-    /// bound stays correct. Guards the leak detector against over-flagging.
-    #[test]
-    fn feat043_balanced_loop_frame_stays_bytes() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (func (export \"entry\") (local i32) \
-                 i32.const 10 local.set 0 \
-                 (loop \
-                   global.get $sp i32.const 32 i32.sub global.set $sp \
-                   global.get $sp i32.const 32 i32.add global.set $sp \
-                   local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0)))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Bytes(32),
-            "a per-iteration balanced alloc/free must keep the finite single-frame \
-             bound; got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #5): table 0 is HOST-WRITABLE
-    /// when imported — the host supplies its slots and scry sees no `table.*`
-    /// op, so a `call_indirect 0` may dispatch a host-installed callee of any
-    /// frame depth. Must be Unknown, not the function's own frame only.
-    #[test]
-    fn feat043_imported_table_indirect_is_unknown() {
-        let r = analyze_default(
-            "(module \
-               (import \"env\" \"t\" (table 1 1 funcref)) \
-               (global $sp (mut i32) (i32.const 1048576)) \
-               (type $ft (func)) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 4096 i32.sub global.set $sp \
-                 i32.const 0 call_indirect 0 (type $ft) \
-                 global.get $sp i32.const 4096 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unknown,
-            "an imported (host-writable) table-0 call_indirect must be Unknown; \
-             got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #5): an EXPORTED defined table 0
-    /// is held by the host, which can overwrite a slot via the embedder API with
-    /// a deeper-framed callee. The declared active-segment target is no longer a
-    /// sound enumeration — must be Unknown.
-    #[test]
-    fn feat043_exported_table_indirect_is_unknown() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 1048576)) \
-               (table (export \"t\") 1 1 funcref) (elem (i32.const 0) func 0) \
-               (type $ft (func)) \
-               (func $small (type $ft) \
-                 global.get $sp i32.const 16 i32.sub global.set $sp \
-                 global.get $sp i32.const 16 i32.add global.set $sp) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 4096 i32.sub global.set $sp \
-                 i32.const 0 call_indirect (type $ft) \
-                 global.get $sp i32.const 4096 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unknown,
-            "an exported (host-writable) table-0 call_indirect must be Unknown; \
-             got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #4): a non-growable, active-
-    /// elem table-0 looks contents-known from its declaration, but a runtime
-    /// `table.set` (or table.copy/fill/init/grow) can overwrite a slot with a
-    /// deeper-framed callee. Resolving the call_indirect to the *declared*
-    /// target then under-counts the stack. Any table-0 mutation must demote the
-    /// table to contents-unknown so the dispatch becomes Unknown.
-    #[test]
-    fn feat043_runtime_table_mutation_is_unknown() {
-        // table 0 is (table 1 1 funcref) — non-growable, active elem slot0=$small —
-        // but `entry` overwrites slot0 with $big (frame 4096) via table.set before
-        // dispatching. The true peak is entry(4096)+$big(4096); the declared
-        // resolution would see only $small(16).
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 1048576)) \
-               (table 1 1 funcref) (elem (i32.const 0) func 0) \
-               (type $ft (func)) \
-               (func $small (type $ft) \
-                 global.get $sp i32.const 16 i32.sub global.set $sp \
-                 global.get $sp i32.const 16 i32.add global.set $sp) \
-               (func $big (export \"big\") (type $ft) \
-                 global.get $sp i32.const 4096 i32.sub global.set $sp \
-                 global.get $sp i32.const 4096 i32.add global.set $sp) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 4096 i32.sub global.set $sp \
-                 i32.const 0 ref.func $big table.set 0 \
-                 i32.const 0 call_indirect (type $ft) \
-                 global.get $sp i32.const 4096 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unknown,
-            "a runtime table.set demotes table-0 to contents-unknown; the dispatch \
-             must be Unknown, not a finite under-count; got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #3): a `call_indirect` against
-    /// a table scry cannot enumerate — a non-zero table index, or a GROWABLE /
-    /// passive-populated table-0 (contents not fully known) — must yield Unknown,
-    /// not a false finite bound that drops the dispatched callee's frame.
-    #[test]
-    fn feat043_unenumerable_indirect_is_unknown() {
-        // call_indirect against table 1 (scry models only table 0).
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (table $t0 1 1 funcref) (table $t1 1 1 funcref) \
-               (elem (table $t1) (i32.const 0) func 0) \
-               (type $ft (func)) \
-               (func \
-                 global.get $sp i32.const 256 i32.sub global.set $sp \
-                 global.get $sp i32.const 256 i32.add global.set $sp) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 512 i32.sub global.set $sp \
-                 i32.const 0 call_indirect $t1 (type $ft) \
-                 global.get $sp i32.const 512 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unknown,
-            "an unenumerable (table 1) call_indirect must be Unknown, not a finite \
-             under-count; got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #2): a `return_call` (tail
-    /// call) was never matched by build_static_call_graph, so its callee was
-    /// dropped from the stack weighting (and from recursion/reachability). A
-    /// tail call keeps the caller's shadow frame live, so entry(8) → mid(16)
-    /// →return_call→ big(256) peaks at 280 — not 256.
-    #[test]
-    fn feat043_tail_call_counted_in_stack() {
-        let r = analyze_default(
-            "(module \
-               (global $sp (mut i32) (i32.const 65536)) \
-               (func \
-                 global.get $sp i32.const 256 i32.sub global.set $sp \
-                 global.get $sp i32.const 256 i32.add global.set $sp) \
-               (func \
-                 global.get $sp i32.const 16 i32.sub global.set $sp \
-                 return_call 0) \
-               (func (export \"entry\") \
-                 global.get $sp i32.const 8 i32.sub global.set $sp \
-                 call 1 \
-                 global.get $sp i32.const 8 i32.add global.set $sp))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Bytes(280),
-            "tail call must contribute its callee's frame (8+16+256=280, not 256); got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-043 SOUNDNESS REGRESSION (clean-room #2b): a self `return_call`
-    /// (tail recursion) must be flagged recursive ⇒ Unbounded, not a finite
-    /// bound (recursion detection rides static_callees, which now sees the
-    /// return_call self-edge).
-    #[test]
-    fn feat043_tail_recursion_is_unbounded() {
-        let r = analyze_default(
-            "(module (global $sp (mut i32) (i32.const 65536)) \
-               (func (export \"loop_tail\") \
-                 global.get $sp i32.const 16 i32.sub global.set $sp \
-                 return_call 0))",
-        );
-        assert_eq!(
-            r.stack_usage.max_stack_bytes,
-            StackBound::Unbounded,
-            "tail recursion must be Unbounded, got {:?}",
-            r.stack_usage.max_stack_bytes
-        );
-    }
-
-    /// FEAT-021 slice-1: a 3-deep direct call chain with constant frames sums
-    /// along the deepest path (16 + 32 + 8 = 56). The reported bound must equal
-    /// the concrete peak (sound + exact here), and per-function frames recorded.
-    #[test]
-    fn feat021_stack_chain_sums_frames() {
-        let res = analyze_fixture("fixture-12-stack-chain.wat");
-        assert_eq!(res.stack_usage.sp_global, Some(0), "global 0 is the SP");
-        assert_eq!(
-            res.stack_usage.max_stack_bytes,
-            StackBound::Bytes(56),
-            "outer(16) -> mid(32) -> inner(8) = 56"
-        );
-        // Per-function frames: inner=8, mid=32, outer=16 (func indices 0,1,2).
-        let frame = |idx: u32| {
-            res.stack_usage
-                .functions
-                .iter()
-                .find(|f| f.func_index == idx)
-                .map(|f| f.frame)
-        };
-        assert_eq!(frame(0), Some(StackBound::Bytes(8)), "inner frame");
-        assert_eq!(frame(1), Some(StackBound::Bytes(32)), "mid frame");
-        assert_eq!(frame(2), Some(StackBound::Bytes(16)), "outer frame");
-        // Soundness: the bound is >= the true peak (56) on the deepest path.
-        assert!(matches!(res.stack_usage.max_stack_bytes, StackBound::Bytes(n) if n >= 56));
-    }
-
-    /// FEAT-021 slice-1: a self-recursive function (call-graph SCC) has no
-    /// finite shadow-stack bound — must report Unbounded, never a finite
-    /// under-count.
-    #[test]
-    fn feat021_stack_recursion_is_unbounded() {
-        let res = analyze_fixture("fixture-13-stack-recursion.wat");
-        assert_eq!(
-            res.stack_usage.max_stack_bytes,
-            StackBound::Unbounded,
-            "recursion through the shadow stack is unbounded"
-        );
-    }
-
-    /// FEAT-021 slice-1: a dynamic (variable) frame is not statically known —
-    /// must report Unknown (a sound admission), never zero.
-    #[test]
-    fn feat021_stack_dynamic_frame_is_unknown() {
-        let res = analyze_fixture("fixture-14-stack-dynamic.wat");
-        let dyn_frame = res
-            .stack_usage
-            .functions
-            .iter()
-            .find(|f| f.func_index == 0)
-            .map(|f| f.frame);
-        assert_eq!(dyn_frame, Some(StackBound::Unknown), "dynamic alloca frame");
-        assert_eq!(res.stack_usage.max_stack_bytes, StackBound::Unknown);
-    }
-
-    /// FEAT-021 slice-1: a module with no mutable i32 global has no shadow
-    /// stack, so the bound is soundly 0 bytes (fixture-01 has no globals).
-    #[test]
-    fn feat021_no_shadow_stack_is_zero() {
-        let res = analyze_fixture("fixture-01-constant-fold.wat");
-        assert_eq!(res.stack_usage.sp_global, None);
-        assert_eq!(res.stack_usage.max_stack_bytes, StackBound::Bytes(0));
     }
 
     /// FEAT-022 slice-1: reachable-from-exports is a sound superset — it
@@ -11420,7 +10361,6 @@ mod tests {
             "(module (memory 3) (func (result i32) (local i32) \
                memory.size local.set 0 local.get 0))",
         );
-        assert!(r.verified_premises.bounded_memory, "no grow ⇒ bounded");
         let found = r.invariants.points.iter().any(|p| {
             p.locals.iter().any(|l| {
                 l.local_index == 0
@@ -11444,7 +10384,6 @@ mod tests {
             "(module (memory 2 10) (func (result i32) (local i32) \
                i32.const 1 memory.grow local.set 0 local.get 0))",
         );
-        assert!(!r.verified_premises.bounded_memory, "grow ⇒ not bounded");
         let found = r.invariants.points.iter().any(|p| {
             p.locals.iter().any(|l| {
                 l.local_index == 0
@@ -12305,42 +11244,8 @@ mod tests {
         );
     }
 
-    /// FEAT-034: scry determines its OWN fusion premises (verify-not-trust):
-    /// bounded_memory = no `memory.grow`; closed_world = no functional imports.
-    #[test]
-    fn feat034_verified_premises() {
-        // memory.grow present → not bounded.
-        let g = analyze_default(
-            "(module (memory 1) (func (export \"g\") (result i32) i32.const 1 memory.grow))",
-        );
-        assert!(
-            !g.verified_premises.bounded_memory,
-            "memory.grow ⇒ not bounded"
-        );
-
-        // memory, no grow, no imports → bounded + closed.
-        let b = analyze_default("(module (memory 1) (func (export \"f\") nop))");
-        assert!(b.verified_premises.bounded_memory, "no grow ⇒ bounded");
-        assert!(
-            b.verified_premises.closed_world,
-            "no imports ⇒ closed world"
-        );
-
-        // a functional import → scry cannot prove closed world.
-        let i = analyze_default("(module (import \"env\" \"h\" (func)) (func (export \"f\") nop))");
-        assert!(
-            !i.verified_premises.closed_world,
-            "functional import ⇒ not provably closed"
-        );
-        assert!(
-            i.verified_premises.bounded_memory,
-            "no memory/grow ⇒ vacuously bounded"
-        );
-    }
-
     /// FEAT-034: a meld v3 premise asserting bounded_memory on a module that
-    /// contains memory.grow is rejected with a disagreement diagnostic, and
-    /// scry keeps its own (unbounded) determination.
+    /// contains memory.grow is rejected with a disagreement diagnostic.
     #[test]
     fn feat034_rejects_false_bounded_memory_premise() {
         // Module with memory.grow.
@@ -12376,9 +11281,6 @@ mod tests {
             },
         )
         .expect("analyze");
-        // scry kept its own determination (not bounded), despite the premise.
-        assert!(!res.verified_premises.bounded_memory);
-        // and flagged the disagreement.
         assert!(
             res.diagnostics
                 .iter()
@@ -12427,6 +11329,544 @@ mod tests {
             "param range must be the join of call-site args [5,10], got {:?}",
             callee.param_ranges
         );
+    }
+
+    /// FEAT-036 SOUNDNESS REGRESSION: every module below calls func 0 once with
+    /// 5 in analysed code and once with 100 at a site the interpreter does not
+    /// walk (a havoc'd region, a tail call, code reached after a degrade). At
+    /// run time the parameter can be 100, so a range that excludes 100 is a
+    /// false claim.
+    #[test]
+    fn feat036_call_sites_the_interpreter_skips_still_count() {
+        let sites = [
+            (
+                "call inside an `if`",
+                "(func (export \"b\") (param i32) local.get 0 if i32.const 100 call 0 drop end)",
+            ),
+            (
+                "call inside the `else` arm",
+                "(func (export \"b\") (param i32) \
+                 local.get 0 if else i32.const 100 call 0 drop end)",
+            ),
+            (
+                "call inside a typed block",
+                "(func (export \"b\") (result i32) block (result i32) i32.const 100 call 0 end)",
+            ),
+            (
+                "tail call",
+                "(func (export \"b\") (result i32) i32.const 100 return_call 0)",
+            ),
+            (
+                "loop whose second pass degrades before the call",
+                "(func (export \"b\") (result i32) (local i32 i32) i32.const 5 local.set 0 \
+                 block loop block local.get 0 call 0 local.set 1 end \
+                 i32.const 100 local.set 0 \
+                 f64.const 1 f64.const 1 f64.add drop br 0 end end i32.const 0)",
+            ),
+            (
+                "call inside an `if` in a loop",
+                "(func (export \"b\") (param i32) \
+                 loop local.get 0 if i32.const 100 call 0 drop end end)",
+            ),
+        ];
+        let mut false_claims = Vec::new();
+        for (what, second) in sites {
+            let r = analyze_default(&alloc::format!(
+                "(module \
+                 (func (param i32) (result i32) local.get 0) \
+                 (func (export \"a\") (result i32) i32.const 5 call 0) \
+                 {second})"
+            ));
+            let callee = r
+                .function_summaries
+                .iter()
+                .find(|f| f.func_index == 0)
+                .expect("callee summary");
+            let admits_100 = match callee.param_ranges.first() {
+                Some(AbstractValue::Unknown) => true,
+                Some(AbstractValue::I32Interval(iv)) => iv.lo <= 100 && 100 <= iv.hi,
+                _ => false,
+            };
+            if !admits_100 {
+                false_claims.push(alloc::format!("{what}: {:?}", callee.param_ranges));
+            }
+        }
+        assert!(
+            false_claims.is_empty(),
+            "param_ranges excludes the value 100 that a real call passes:\n{}",
+            false_claims.join("\n")
+        );
+    }
+
+    /// The other direction: an `if` that does not call the function, and a call
+    /// inside an analysed loop, must not cost the range.
+    #[test]
+    fn feat036_unrelated_havoc_keeps_the_range() {
+        let r = analyze_default(
+            "(module \
+             (func (param i32) (result i32) local.get 0) \
+             (func (export \"a\") (param i32) (local i32) \
+               local.get 0 if i32.const 1 local.set 1 end \
+               i32.const 5 call 0 local.set 1) \
+             (func (export \"b\") (param i32) (local i32) \
+               loop i32.const 10 call 0 local.set 1 local.get 0 br_if 0 end))",
+        );
+        assert!(
+            r.gaps
+                .iter()
+                .any(|g| g.kind == GapKind::UnmodeledControlFlow),
+            "the fixture must contain a havoc'd region"
+        );
+        let callee = r
+            .function_summaries
+            .iter()
+            .find(|f| f.func_index == 0)
+            .expect("callee summary");
+        assert!(
+            matches!(
+                callee.param_ranges.first(),
+                Some(AbstractValue::I32Interval(iv)) if iv.lo == 5 && iv.hi == 10
+            ),
+            "every call site is analysed, so the range stays [5,10]; got {:?}",
+            callee.param_ranges
+        );
+    }
+
+    /// SOUNDNESS REGRESSION (#284): each module divides by zero when its export
+    /// `f` runs with argument 1, checked with wasmtime (the imported function
+    /// returns 0). A `ProvenSafe` on that division is a false proof.
+    #[test]
+    fn divisions_that_trap_are_never_proven_safe() {
+        let modules = [
+            (
+                r#"result of an imported function"#,
+                r#"(module (import "env" "z" (func (param i32) (result i32))) (func (export "f") (param i32) (result i32) i32.const 100 i32.const 7 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"branch out of an `if` past a later write"#,
+                r#"(module (func (export "f") (param i32) (result i32) (local i32) block local.get 0 if br 1 end i32.const 5 local.set 1 end i32.const 10 local.get 1 i32.div_u))"#,
+            ),
+            (
+                r#"loop back-edge from inside an `if`"#,
+                r#"(module (func (export "f") (param i32) (result i32) (local i32 i32) i32.const 5 local.set 1 loop i32.const 10 local.get 1 i32.div_u local.set 2 i32.const 0 local.set 1 local.get 0 if br 1 end end local.get 2))"#,
+            ),
+            (
+                r#"branch out of a nested region in an `if`"#,
+                r#"(module (func (export "f") (param i32) (result i32) (local i32) block local.get 0 if block local.get 0 br_if 2 end end i32.const 5 local.set 1 end i32.const 10 local.get 1 i32.div_u))"#,
+            ),
+            (
+                r#"`br_table` out of an `if`"#,
+                r#"(module (func (export "f") (param i32) (result i32) (local i32) block local.get 0 if local.get 0 br_table 0 1 0 end i32.const 5 local.set 1 end i32.const 10 local.get 1 i32.div_u))"#,
+            ),
+            (
+                r#"typed block over a smaller value"#,
+                r#"(module (func (export "f") (param i32) (result i32) i32.const 100 i32.const 7 block (result i32) i32.const 0 end i32.div_u return))"#,
+            ),
+            (
+                r#"typed `if` over a smaller value"#,
+                r#"(module (func (export "f") (param i32) (result i32) i32.const 100 i32.const 7 local.get 0 if (result i32) i32.const 0 else i32.const 1 end i32.div_u return))"#,
+            ),
+            (
+                r#"block with parameters"#,
+                r#"(module (type $t (func (param i32) (result i32))) (func (export "f") (param i32) (result i32) i32.const 100 i32.const 7 block (type $t) i32.const 7 i32.sub end i32.div_u))"#,
+            ),
+            (
+                r#"callee with an early `return`"#,
+                r#"(module (func (param i32) (result i32) block local.get 0 i32.eqz br_if 0 i32.const 0 return end i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"callee with `return` inside an `if`"#,
+                r#"(module (func (param i32) (result i32) local.get 0 if i32.const 0 return end i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"callee that branches to its own label"#,
+                r#"(module (func (param i32) (result i32) (local i32) block local.get 0 i32.eqz br_if 0 i32.const 0 br 1 end i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"callee with a guarded exit"#,
+                r#"(module (func (param i32) (result i32) (local i32) i32.const 0 local.get 0 i32.const 1 i32.eq br_if 0 local.set 1 i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"callee that returns from inside a loop"#,
+                r#"(module (func (param i32) (result i32) loop local.get 0 i32.eqz br_if 0 i32.const 0 return end i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"callee that degrades inside a block"#,
+                r#"(module (func (param i32) (result i32) i32.const 5 block f64.const 1 f64.const 1 f64.add drop end i32.const 5 i32.sub) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 call 0 i32.div_u))"#,
+            ),
+            (
+                r#"re-evaluated callee with an early `return`"#,
+                r#"(module (func (param i32) (result i32) block local.get 0 i32.eqz br_if 0 i32.const 0 return end i32.const 5) (func (export "f") (param i32) (result i32) i32.const 10 i32.const 1 call 0 i32.div_u))"#,
+            ),
+        ];
+        let mut false_proofs = Vec::new();
+        for (what, src) in modules {
+            let r = analyze_default(src);
+            let f = r
+                .trap_checks
+                .iter()
+                .map(|t| t.func_index)
+                .max()
+                .expect("the division is reported");
+            let div = r
+                .trap_checks
+                .iter()
+                .find(|t| t.func_index == f && t.kind == TrapKind::DivByZero)
+                .expect("the division is reported");
+            if div.verdict != TrapVerdict::PotentialTrap {
+                false_proofs.push(what);
+            }
+        }
+        assert!(
+            false_proofs.is_empty(),
+            "proven safe, but traps: {false_proofs:#?}"
+        );
+    }
+
+    /// The other direction: the same shapes with no way to a zero divisor keep
+    /// their proof, so the fix above is not "never prove anything".
+    #[test]
+    fn divisions_next_to_the_fixed_shapes_stay_proven() {
+        let modules = [
+            // the import's result is not the divisor
+            r#"(module (import "env" "z" (func (param i32) (result i32)))
+               (func (export "f") (result i32) i32.const 7 call 0 i32.const 5 i32.div_u))"#,
+            // the branch leaves after the write
+            r#"(module (func (export "f") (param i32) (result i32) (local i32)
+               block i32.const 5 local.set 1 local.get 0 if br 1 end end
+               i32.const 10 local.get 1 i32.div_u))"#,
+            // both exits of the callee are non-zero
+            r#"(module (func (param i32) (result i32)
+               block local.get 0 i32.eqz br_if 0 i32.const 3 return end i32.const 5)
+               (func (export "f") (param i32) (result i32)
+               i32.const 10 local.get 0 call 0 i32.div_u))"#,
+        ];
+        for src in modules {
+            let r = analyze_default(src);
+            assert!(
+                r.trap_checks
+                    .iter()
+                    .any(|t| t.kind == TrapKind::DivByZero && t.verdict == TrapVerdict::ProvenSafe),
+                "lost the proof in {src}: {:?}",
+                r.trap_checks
+            );
+        }
+    }
+
+    /// SOUNDNESS REGRESSION (#284): each module traps when its export `f` runs,
+    /// checked with wasmtime. They come from a review of the whole engine:
+    /// static offsets and negative addresses, several memories, page sizes,
+    /// table initialisers, and a loop that stops being analysed half-way.
+    #[test]
+    fn modules_that_trap_have_no_all_clear() {
+        let modules = [
+            (
+                "oob_offset",
+                r#"(module (memory 1) (func (export "f") (result i32) i32.const 16 i32.load offset=4294967280))"#,
+            ),
+            (
+                "oob_neg",
+                r#"(module (memory 1) (func (export "f") (result i32) i32.const -16 i32.load offset=16))"#,
+            ),
+            (
+                "oob_mm",
+                r#"(module (memory $a 2) (memory $b 1) (func (export "f") (result i32) i32.const 70000 i32.load $b))"#,
+            ),
+            (
+                "oob_immem",
+                r#"(module (import "env" "m" (memory $a 1)) (memory $b 2) (func (export "f") (result i32) i32.const 70000 i32.load $a))"#,
+            ),
+            (
+                "mm_content",
+                r#"(module (memory $a 1) (memory $b 1) (func (export "f") (result i32) i32.const 0 i32.const 0 i32.store $a i32.const 0 i32.const 1 i32.store $b i32.const 10 i32.const 0 i32.load $a i32.div_u))"#,
+            ),
+            (
+                "loop_div",
+                r#"(module (func (export "f") (result i32) (local $d i32) (local $r i32) i32.const 1 local.set $d loop $l block i32.const 10 local.get $d i32.div_u local.set $r end i32.const 0 local.set $d nop br $l end local.get $r))"#,
+            ),
+            (
+                "loop_mem",
+                r#"(module (memory 1) (func (export "f") (result i32) (local $a i32) (local $r i32) loop $l block local.get $a i32.load local.set $r end i32.const 65536 local.set $a nop br $l end local.get $r))"#,
+            ),
+            (
+                "tabinit",
+                r#"(module (type $t (func (result i32))) (global $sp (mut i32) (i32.const 65536)) (global $low (mut i32) (i32.const 65536)) (table 3 3 funcref (ref.func $zero)) (elem (i32.const 0) func $one) (func $one (type $t) i32.const 1) (func $zero (type $t) global.get $sp i32.const 1000 i32.sub global.set $sp global.get $sp global.set $low global.get $sp i32.const 1000 i32.add global.set $sp i32.const 0) (func (export "f") (param i32) (result i32) i32.const 10 local.get 0 i32.const 1 i32.and call_indirect (type $t) i32.div_u) (func (export "used") (param i32) (result i32) local.get 0 i32.const 1 i32.and call_indirect (type $t) drop i32.const 65536 global.get $low i32.sub))"#,
+            ),
+            (
+                "extconst",
+                r#"(module (type $t (func (result i32))) (global $sp (mut i32) (i32.const 65536)) (global $low (mut i32) (i32.const 65536)) (table 4 4 funcref) (elem (i32.const 0) func $one $one) (elem (offset (i32.add (i32.const 2) (i32.const -2))) func $zero) (func $one (type $t) i32.const 1) (func $zero (type $t) global.get $sp i32.const 1000 i32.sub global.set $sp global.get $sp global.set $low global.get $sp i32.const 1000 i32.add global.set $sp i32.const 0) (func (export "f") (result i32) i32.const 10 i32.const 0 call_indirect (type $t) i32.div_u) (func (export "used") (result i32) (local $r i32) i32.const 0 call_indirect (type $t) local.set $r i32.const 65536 global.get $low i32.sub))"#,
+            ),
+            (
+                "pagesize",
+                r#"(module (memory 1 (pagesize 1)) (func (export "f") (result i32) i32.const 100 i32.load))"#,
+            ),
+            (
+                "psize2",
+                r#"(module (memory 1 (pagesize 1)) (func (export "f") (result i32) (local $r i32) i32.const 100000 memory.grow local.set $r i32.const 10 i32.const 100001 memory.size i32.sub i32.div_u))"#,
+            ),
+        ];
+        let mut false_proofs = Vec::new();
+        for (what, src) in modules {
+            let r = analyze_default(src);
+            assert!(!r.trap_checks.is_empty(), "{what}: no verdict at all");
+            if r.trap_checks
+                .iter()
+                .all(|t| t.verdict == TrapVerdict::ProvenSafe)
+            {
+                false_proofs.push(what);
+            }
+        }
+        assert!(
+            false_proofs.is_empty(),
+            "all proven safe, but traps: {false_proofs:#?}"
+        );
+    }
+
+    /// No stack size is given for any module, also where it would look safe to
+    /// say 0, and the reason is there without diagnostics switched on.
+    #[test]
+    fn stack_sizes_are_unknown_with_a_reason() {
+        for src in [
+            "(module)",
+            r#"(module (func (export "f")))"#,
+            r#"(module (global (mut i32) (i32.const 65536)) (func $g) (func (export "f") global.get 0 i32.const 16 i32.sub global.set 0 call $g global.get 0 i32.const 16 i32.add global.set 0))"#,
+            r#"(module (func $f (export "f") call $f))"#,
+        ] {
+            let r = analyze_default(src);
+            let usage = &r.stack_usage;
+            assert_eq!(usage.max_stack_bytes, StackBound::Unknown, "{src}");
+            assert_eq!(usage.functions.len(), r.function_summaries.len(), "{src}");
+            for f in &usage.functions {
+                assert_eq!(
+                    (f.frame, f.max_stack),
+                    (StackBound::Unknown, StackBound::Unknown)
+                );
+            }
+            assert_eq!(usage.reason, NO_STACK_FIGURES);
+            assert!(r.advisories.iter().all(|a| a.code != "unbounded-stack"));
+        }
+    }
+
+    /// Every call site in the bytecode has exactly one edge, and an edge whose
+    /// targets are not all known says so.
+    #[test]
+    fn every_call_site_has_an_edge() {
+        let reachable = analyze_default(r#"(module (type $t (func (result i32))) (table 1 1 funcref (ref.func $hidden)) (func $hidden (type $t) i32.const 42) (func (export "f") (result i32) i32.const 0 call_indirect (type $t)))"#).reachable_from_exports;
+        assert_eq!(reachable, [0, 1], "the table initialiser names function 0");
+        for (src, tag) in [
+            (
+                r#"(module (type $t (func (result i32))) (table $a 1 1 funcref) (table $b 1 1 funcref) (elem (table $b) (i32.const 0) func $one) (func $one (type $t) i32.const 1) (func (export "f") (result i32) i32.const 0 call_indirect $b (type $t)))"#,
+                SoundnessTag::UnsoundFallback,
+            ),
+            (
+                r#"(module (type $t (func (result i32))) (import "env" "t" (table 1 1 funcref)) (elem (i32.const 0) func $one) (func $one (type $t) i32.const 1) (func (export "f") (result i32) i32.const 0 call_indirect (type $t)))"#,
+                SoundnessTag::UnsoundFallback,
+            ),
+            (
+                r#"(module (type $t (func (result i32))) (table 2 2 funcref) (elem (i32.const 0) func $one) (elem declare func $two) (func $one (type $t) i32.const 1) (func $two (type $t) i32.const 2) (func (export "f") (result i32) i32.const 0 ref.func $two table.set 0 i32.const 0 call_indirect (type $t)) (func (export "g") (result i32) i32.const 0 call_indirect (type $t)))"#,
+                SoundnessTag::UnsoundFallback,
+            ),
+            (
+                r#"(module (type $t (func (result i32))) (table 2 2 funcref) (elem (i32.const 0) func $one $two) (func $one (type $t) i32.const 1) (func $two (type $t) i32.const 2) (func (export "f") (result i32) (local $i i32) (local $r i32) loop $l block local.get $i call_indirect (type $t) local.set $r end block $x local.get $i br_if $x i32.const 1 local.set $i nop br $l end end local.get $r))"#,
+                SoundnessTag::Sound,
+            ),
+        ] {
+            let r = analyze_default(src);
+            assert!(!r.call_graph.is_empty());
+            assert!(r.call_graph.iter().all(|e| e.soundness == tag), "{src}");
+        }
+        let r = analyze_default(
+            r#"(module (type $t (func (result i32))) (table 2 2 funcref) (elem (i32.const 0) func $one $two) (func $one (type $t) i32.const 1) (func $two (type $t) i32.const 2) (func (export "f") (result i32) (local $i i32) (local $r i32) loop $l block local.get $i call_indirect (type $t) local.set $r end block $x local.get $i br_if $x i32.const 1 local.set $i nop br $l end end local.get $r))"#,
+        );
+        assert_eq!(r.call_graph.len(), 1);
+        assert_eq!(r.call_graph[0].resolved_targets, [0, 1]);
+        // Skipped region, code after a degrade, a tail call, dead code.
+        let r = analyze_default(
+            r#"(module (func $g) (func (export "f") (param i32)
+               local.get 0 if call $g end f32.const 1 drop call $g
+               local.get 0 if return_call $g end unreachable call $g))"#,
+        );
+        let sites: Vec<u32> = r.call_graph.iter().map(|e| e.pc).collect();
+        assert_eq!(sites, [2, 6, 9, 12]);
+    }
+
+    /// Outside the listed set nothing is called safe, and the reason is named.
+    #[test]
+    fn unlisted_constructs_withdraw_every_safety_claim() {
+        let safe = r#"(func (export "f") (result i32) i32.const 10 i32.const 5 i32.div_u)"#;
+        let verdict = |extra: &str| {
+            let r = analyze_default(&alloc::format!("(module {extra} {safe})"));
+            let div = r
+                .trap_checks
+                .iter()
+                .find(|t| t.kind == TrapKind::DivByZero)
+                .expect("the division is reported")
+                .verdict;
+            (div, r.gaps)
+        };
+        let (div, gaps) = verdict("(memory 1)");
+        assert_eq!(div, TrapVerdict::ProvenSafe);
+        assert!(gaps.is_empty());
+        for (extra, reason) in [
+            ("(memory 1) (memory 1)", "a second memory"),
+            ("(memory i64 1)", "a 64-bit memory"),
+            ("(memory 1 1 shared)", "a shared memory"),
+            ("(type (struct))", "a garbage-collected type"),
+            (
+                "(memory 1) (func i32.const 0 i32.atomic.load drop)",
+                "I32AtomicLoad",
+            ),
+            ("(func ref.null func drop)", "RefNull"),
+        ] {
+            let (div, gaps) = verdict(extra);
+            assert_eq!(div, TrapVerdict::PotentialTrap, "{extra}");
+            assert!(gaps.iter().any(|g| g.op == reason), "{extra}: {gaps:?}");
+        }
+    }
+
+    /// An export can be called at any time, after other exports and after the
+    /// host wrote to what it can reach. So the initial value of a global, of
+    /// memory or of a shared table proves nothing, and a host that shares its
+    /// memory can change it during an imported call.
+    #[test]
+    fn nothing_is_assumed_about_the_state_at_entry() {
+        for (what, src) in [
+            (
+                "exported global",
+                r#"(module (global (export "g") (mut i32) (i32.const 5)) (func (export "f") (result i32) i32.const 10 global.get 0 i32.div_u))"#,
+            ),
+            (
+                "imported global",
+                r#"(module (import "h" "g" (global (mut i32))) (func (export "f") (result i32) i32.const 10 global.get 0 i32.div_u))"#,
+            ),
+            (
+                "another export",
+                r#"(module (global (mut i32) (i32.const 5)) (func (export "z") i32.const 0 global.set 0) (func (export "f") (result i32) i32.const 10 global.get 0 i32.div_u))"#,
+            ),
+            (
+                "exported memory",
+                r#"(module (memory (export "m") 1) (data (i32.const 0) "\05") (func (export "f") (result i32) i32.const 10 i32.const 0 i32.load i32.div_u))"#,
+            ),
+            (
+                "imported memory",
+                r#"(module (import "h" "m" (memory 1)) (data (i32.const 0) "\05") (func (export "f") (result i32) i32.const 10 i32.const 0 i32.load i32.div_u))"#,
+            ),
+            (
+                "memory during an import",
+                r#"(module (import "h" "i" (func)) (memory (export "m") 1) (func (export "f") (result i32) i32.const 0 i32.const 5 i32.store call 0 i32.const 10 i32.const 0 i32.load i32.div_u))"#,
+            ),
+            (
+                "exported table",
+                r#"(module (type (func (result i32))) (table (export "t") 1 1 funcref) (elem (i32.const 0) func 0) (func (type 0) i32.const 5) (func (export "z") (type 0) i32.const 0) (func (export "f") (result i32) i32.const 10 i32.const 0 call_indirect (type 0) i32.div_u))"#,
+            ),
+        ] {
+            let r = analyze_default(src);
+            let div = r.trap_checks.iter().find(|t| t.kind == TrapKind::DivByZero);
+            assert_eq!(
+                div.expect("the division is reported").verdict,
+                TrapVerdict::PotentialTrap,
+                "{what}"
+            );
+        }
+    }
+
+    /// `x := y + 1` with `y >= 5` does not give `x >= 6`: the addition wraps. And
+    /// after a degrade no program point is published.
+    #[test]
+    fn program_points_hold_at_run_time() {
+        let r = analyze_default(
+            r#"(module (func (export "f") (param $y i32) (result i32) (local $x i32) block local.get $y i32.const 5 i32.lt_s br_if 0 local.get $y i32.const 1 i32.add local.set $x end local.get $x))"#,
+        );
+        for p in r.invariants.points.iter().filter(|p| p.pc >= 8) {
+            if let AbstractValue::I32Interval(iv) = &p.locals[1].value {
+                assert!(
+                    iv.lo <= i32::MIN as i64,
+                    "f(i32::MAX) has x = i32::MIN: {p:?}"
+                );
+            }
+        }
+        let r = analyze_default(
+            r#"(module (func (export "f") (param $n i32) (result i32) (local $x i32) (local $y i32) loop $l local.get $x i32.const 1 i32.add local.set $x local.get $x i32.const 5 i32.lt_s br_if $l nop local.get $n if i32.const 3 local.set $y end end local.get $x))"#,
+        );
+        let degrade = r.gaps.iter().find(|g| g.kind == GapKind::UnsupportedOp);
+        let degrade = degrade.expect("the nop degrades").pc;
+        assert!(r.invariants.points.iter().all(|p| p.pc < degrade));
+    }
+
+    /// The state a guard refines holds only where its branch is not taken, so
+    /// it belongs to the `br_if`, not to the operators before it.
+    #[test]
+    fn a_guard_refines_only_after_its_branch() {
+        let r = analyze_default(
+            r#"(module (func (export "f") (param i32) (result i32) block local.get 0 i32.const 10 i32.ge_s br_if 0 end local.get 0))"#,
+        );
+        let hi = |pc: u32| {
+            r.invariants
+                .points
+                .iter()
+                .find(|p| p.pc == pc)
+                .map(|p| match &p.locals[0].value {
+                    AbstractValue::I32Interval(iv) => iv.hi,
+                    _ => i64::MAX,
+                })
+        };
+        assert_eq!((hi(1), hi(4)), (None, Some(9)));
+    }
+
+    /// `x <u -1` holds for x = 5, and `x <u y` for y = -1.
+    #[test]
+    fn unsigned_guard_facts_are_unsigned() {
+        let facts = analyze_default(r#"(module (func (export "f") (param i32 i32) (result i32) local.get 0 i32.const -1 i32.lt_u if i32.const 1 return end i32.const 0))"#).pentagon_facts;
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].bound, PentagonBound::Const(u32::MAX as i64));
+        assert!(facts[0].unsigned);
+        let facts = analyze_default(r#"(module (func (export "f") (param i32 i32) (result i32) local.get 0 local.get 1 i32.lt_u if i32.const 1 return end i32.const 0))"#).pentagon_facts;
+        assert!(facts[0].unsigned);
+    }
+
+    /// An import that a reachable function calls is reachable.
+    #[test]
+    fn called_imports_are_reachable() {
+        let r = analyze_default(
+            r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $x (param i32))) (memory (export "memory") 1) (func (export "_start") i32.const 42 call $x))"#,
+        );
+        assert_eq!(r.reachable_from_exports, [0, 1]);
+        let r = analyze_default(
+            r#"(module (import "h" "a" (func)) (import "h" "b" (func)) (func call 1) (func (export "f") call 0))"#,
+        );
+        assert_eq!(
+            r.reachable_from_exports,
+            [0, 3],
+            "nothing live calls import 1"
+        );
+    }
+
+    /// A secret that decides which value is returned leaks, whichever arm of the
+    /// `if` is written last and however the function returns.
+    #[test]
+    fn taint_joins_both_arms_and_early_returns() {
+        for body in [
+            "(local i32) i32.const 1 if local.get 0 local.set 1 else i32.const 0 local.set 1 end local.get 1",
+            "local.get 0 if i32.const 1 return end i32.const 0",
+        ] {
+            let bytes = wat::parse_str(alloc::format!(
+                "(module (func (export \"f\") (param i32) (result i32) {body}))"
+            ))
+            .unwrap();
+            let r = analyze(
+                bytes,
+                AnalysisConfig {
+                    widening_threshold: Some(3),
+                    emit_diagnostics: false,
+                    taint_policy: Some(TaintPolicy {
+                        high_params: alloc::vec![0],
+                        low_results: alloc::vec![0],
+                    }),
+                },
+            )
+            .unwrap();
+            assert_eq!(r.taint_findings.len(), 1, "{body}");
+        }
     }
 
     /// FEAT-036 soundness: an EXPORTED function has unknown external arguments,
@@ -12570,45 +12010,6 @@ mod tests {
              the host ⇒ params must be ⊤, got {:?}",
             callee.param_ranges
         );
-    }
-
-    /// FEAT-021 slice-2b: the self-measuring fixture (two mutable i32 globals:
-    /// SP=0 + min_sp=1) must still resolve SP to global 0 and report the chain
-    /// bound 32+16 = 48 — the min-recording `global.get SP` reads (not followed
-    /// by `i32.sub`) do not perturb frame detection.
-    #[test]
-    fn feat021_measured_chain_bound() {
-        let res = analyze_fixture("fixture-16-stack-measured.wat");
-        assert_eq!(
-            res.stack_usage.sp_global,
-            Some(0),
-            "SP is global 0 despite min_sp"
-        );
-        assert_eq!(
-            res.stack_usage.max_stack_bytes,
-            StackBound::Bytes(48),
-            "entry(32) -> deep(16) = 48"
-        );
-    }
-
-    /// FEAT-021 slice-1 SOUNDNESS REGRESSION (clean-room finding): a constant
-    /// prologue frame PLUS a later dynamic `alloca` decrement must be Unknown —
-    /// reporting the constant 16 would under-count the true `16 + param` peak.
-    #[test]
-    fn feat021_const_frame_plus_dynamic_is_unknown() {
-        let res = analyze_fixture("fixture-15-stack-alloca.wat");
-        let f = res
-            .stack_usage
-            .functions
-            .iter()
-            .find(|f| f.func_index == 0)
-            .map(|f| f.frame);
-        assert_eq!(
-            f,
-            Some(StackBound::Unknown),
-            "const frame + dynamic alloca must be Unknown, never the under-counted constant"
-        );
-        assert_eq!(res.stack_usage.max_stack_bytes, StackBound::Unknown);
     }
 
     // ── FEAT-077 (scry#123): two-tier function identity ─────────────────────
@@ -12943,24 +12344,6 @@ mod tests {
         );
     }
 
-    /// FEAT-087: a module-scoped advisory (`unbounded-stack`) is identified by
-    /// the literal `<module>`, which no function body feeds — so it survives an
-    /// edit to its own module. Pinned as a GATE rather than left to the
-    /// construction-site default, so the value is a decision and not a seed.
-    #[test]
-    fn feat087_a_module_scoped_ident_survives_any_edit() {
-        let r = analyze_default("(module (func $recurse (result i32) call $recurse))");
-        let a = r
-            .advisories
-            .iter()
-            .find(|a| a.code == "unbounded-stack")
-            .expect("a recursive module must raise unbounded-stack");
-        assert!(
-            a.ident_survives_own_edit,
-            "the `<module>` ident is body-independent"
-        );
-    }
-
     /// FEAT-064 AC3 (scry#122, scry#123): does a GENUINE fix present as a
     /// changed obligation at a SURVIVING site? AC3 was left explicitly OPEN
     /// because the only evidence was a sample of scry's own history, which
@@ -13000,7 +12383,7 @@ mod tests {
             let v: alloc::vec::Vec<_> = r
                 .advisories
                 .iter()
-                .filter(|a| !a.obligation_id.is_empty() && a.code != "unbounded-stack")
+                .filter(|a| !a.obligation_id.is_empty())
                 .map(|a| (a.obligation_id.clone(), a.site_key.clone(), a.code.clone()))
                 .collect();
             v
@@ -13447,40 +12830,10 @@ mod tests {
         );
     }
 
-    // ─────────────── FEAT-065 (REQ-021): verify_against ───────────────
-
-    /// Shared driver: analyze both texts, adjudicate `after` against `before`.
-    fn adjudicate(before: &str, after: &str) -> (AnalysisResult, AnalysisResult, VerifyReport) {
-        let b = analyze_default(before);
-        let a = analyze_default(after);
-        let rep = verify_against(&b, &a);
-        (b, a, rep)
-    }
-
-    fn open_advisories(r: &AnalysisResult) -> alloc::vec::Vec<&Advisory> {
-        r.advisories
-            .iter()
-            .filter(|a| a.class.is_open_obligation())
-            .collect()
-    }
-
-    /// The stamped `site_key` of the `code` advisory in function `fi` — with a
-    /// panic (not a silent None) when the fixture failed to raise it, so no
-    /// test downstream of this helper can be vacuous about its fixture.
-    fn site_of(r: &AnalysisResult, fi: u32, code: &str) -> String {
-        r.advisories
-            .iter()
-            .find(|a| a.func_index == fi && a.code == code && !a.site_key.is_empty())
-            .unwrap_or_else(|| panic!("fixture must raise a stamped `{code}` in func {fi}"))
-            .site_key
-            .clone()
-    }
-
-    /// FEAT-065: `func_identities` is the adjudicator's function-level surface:
+    /// FEAT-065: the function-level identities:
     /// one entry per defined function, `ident` from the same tier decision the
     /// advisories carry, and `body_shape_hash` ALWAYS populated. The shape hash
-    /// is immediate-blind BY DESIGN (that is what makes a shape-preserving fix
-    /// adjudicable): two bodies differing only in immediates hash identically,
+    /// is immediate-blind BY DESIGN : two bodies differing only in immediates hash identically,
     /// two bodies differing in operator shape do not.
     #[test]
     fn feat065_func_identities_cover_every_defined_function() {
@@ -13506,8 +12859,7 @@ mod tests {
             "tier 4: ident IS the body shape hash"
         );
         assert!(!unnamed_div.ident_survives_own_edit);
-        // Immediate-blindness, the property `discharged` soundness rests on:
-        // same operator shape (const const div) despite different immediates.
+        // Immediate-blindness: same operator shape (const const div) despite different immediates.
         assert_eq!(
             named.body_shape_hash, unnamed_div.body_shape_hash,
             "shape hash must be immediate-blind (op names only)"
@@ -13518,606 +12870,6 @@ mod tests {
         );
     }
 
-    /// FEAT-065 AC9 (ADVERSARIAL — the original test passed vacuously): a
-    /// module compared with ITSELF yields one verdict per open obligation and
-    /// EVERY one of them is `still-open-untouched`. No regressed, no moved,
-    /// no discharged, no removed, no uncertain, nothing introduced. The AC
-    /// text predates the AC2 still-open split; self-comparison means unchanged
-    /// bodies, so the correct expectation is the `-untouched` arm.
-    #[test]
-    fn feat065_ac9_self_comparison_yields_only_still_open_untouched() {
-        // The last two functions are BYTE-IDENTICAL unnamed bodies: they share
-        // one body-shape-hash identity, so their sites are AMBIGUOUS (claimed
-        // by two functions). Self-comparison must still adjudicate them
-        // still-open-untouched — the population is unchanged wholesale, and 30
-        // of 10,558 verdicts on scry's own module sit on exactly this shape.
-        let src = "(module \
-             (func $rec (result i32) call $rec) \
-             (func $open (param i32) (result i32) local.get 0 local.get 0 i32.div_s) \
-             (func $safe (result i32) i32.const 10 i32.const 7 i32.div_s) \
-             (func (param i32) (result i32) i32.const 9 local.get 0 i32.div_s) \
-             (func (param i32) (result i32) i32.const 9 local.get 0 i32.div_s))";
-        let r = analyze_default(src);
-        // Non-vacuity of the ambiguity: one site key must be claimed by BOTH
-        // duplicate functions.
-        {
-            let mut funcs_per_site: alloc::collections::BTreeMap<
-                &str,
-                alloc::collections::BTreeSet<u32>,
-            > = alloc::collections::BTreeMap::new();
-            for adv in r.advisories.iter().filter(|x| !x.site_key.is_empty()) {
-                funcs_per_site
-                    .entry(adv.site_key.as_str())
-                    .or_default()
-                    .insert(adv.func_index);
-            }
-            assert!(
-                funcs_per_site.values().any(|f| f.len() > 1),
-                "fixture must contain an AMBIGUOUS site (duplicate unnamed bodies)"
-            );
-        }
-        // Non-vacuity: the fixture must carry open obligations ACROSS SCOPES
-        // (module-scoped unbounded-stack + site-scoped div-by-zero) AND at
-        // least one proven-safe fact (so the regression path has material to
-        // stay silent about).
-        let open = open_advisories(&r);
-        assert!(
-            open.len() >= 3 && open.iter().any(|a| a.code == "unbounded-stack"),
-            "fixture must raise >=3 open obligations incl. unbounded-stack; got {:?}",
-            r.advisories
-                .iter()
-                .map(|a| &a.code)
-                .collect::<alloc::vec::Vec<_>>()
-        );
-        assert!(
-            r.advisories
-                .iter()
-                .any(|a| a.class == AdvisoryClass::LeverageableFact),
-            "fixture must carry a proven-safe fact"
-        );
-
-        let rep = verify_against(&r, &r);
-        assert_eq!(
-            rep.verdicts.len(),
-            open.len(),
-            "self-comparison must adjudicate EVERY open obligation (no silent drop); got {:?}",
-            rep.verdicts
-        );
-        for v in &rep.verdicts {
-            assert_eq!(
-                v.verdict,
-                VerifyVerdict::StillOpenUntouched,
-                "self-comparison: every verdict is still-open-untouched, got {v:?}"
-            );
-            assert!(!v.introduced, "nothing is introduced by a no-op: {v:?}");
-        }
-        assert!(rep.gate_pass(), "a no-op edit must pass the gate");
-        assert_eq!(rep.exit_code(), 0);
-    }
-
-    /// FEAT-065 AC2/AC3/AC6: the fix-invisible case must come back
-    /// `still-open-after-edit`, while an obligation in a function the edit did
-    /// NOT touch stays `still-open-untouched`. The discriminator is the body
-    /// shape hash (AC3): a body that did not change cannot contain a fix.
-    ///
-    /// FIXTURE NOTE (FEAT-089): this test originally used the canonical
-    /// `local.get L; i32.eqz; br_if` repair — which FEAT-089 made VISIBLE, so
-    /// it no longer exercises the invisible path. The fix here is the
-    /// operand-REVERSED guard `(i32.eq (i32.const 0) (local.get L))` —
-    /// semantically the identical repair, but the guard recogniser matches
-    /// only the `local.get`-first idiom, so the obligation genuinely persists.
-    /// If a later feature recognises this shape too, this fixture must move to
-    /// a still-invisible one again.
-    #[test]
-    fn feat065_ac6_fix_invisible_is_still_open_after_edit_not_untouched() {
-        const BEFORE: &str = "(module \
-             (func $d (export \"d\") (param i32) (result i32) (local $r i32) \
-               block i32.const 10 local.get 0 i32.div_s local.set $r end \
-               local.get $r) \
-             (func $u (param i32) (result i32) i32.const 20 local.get 0 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func $d (export \"d\") (param i32) (result i32) (local $r i32) \
-               block i32.const 0 local.get 0 i32.eq br_if 0 \
-               i32.const 10 local.get 0 i32.div_s local.set $r end \
-               local.get $r) \
-             (func $u (param i32) (result i32) i32.const 20 local.get 0 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        // Non-vacuity: div-by-zero must be open in BOTH functions in BOTH runs
-        // (FEAT-089: the genuine fix does not close the obligation).
-        let s_d = site_of(&b, 0, "div-by-zero");
-        let s_u = site_of(&b, 1, "div-by-zero");
-        assert_eq!(
-            s_d,
-            site_of(&a, 0, "div-by-zero"),
-            "identity must survive the fix"
-        );
-        assert_eq!(s_u, site_of(&a, 1, "div-by-zero"));
-
-        let verdict_at = |s: &str| {
-            rep.verdicts
-                .iter()
-                .find(|v| v.site_key == *s && v.code == "div-by-zero")
-                .unwrap_or_else(|| {
-                    panic!("a verdict must exist for site {s}; got {:?}", rep.verdicts)
-                })
-        };
-        assert_eq!(
-            verdict_at(&s_d).verdict,
-            VerifyVerdict::StillOpenAfterEdit,
-            "the edited function's persisting obligation is fix-invisible, NOT untouched"
-        );
-        assert_eq!(
-            verdict_at(&s_u).verdict,
-            VerifyVerdict::StillOpenUntouched,
-            "an untouched function's obligation must not inherit the edit signal"
-        );
-        assert!(rep.gate_pass(), "still-open is not a failure signal");
-    }
-
-    /// FEAT-065 AC1/AC4: `discharged` IS reachable — on the shape it is sound
-    /// for: a shape-preserving fix (immediates only: `i32.const 0` divisor →
-    /// `i32.const 7`) in a named function. Every conjunct holds: matched by
-    /// site_key, !id_build_local, ident_survives_own_edit, group membership
-    /// unchanged — and the operator shape is unchanged, so site
-    /// correspondence is exact and the discharge is a certainty claim.
-    #[test]
-    fn feat065_ac4_discharged_on_a_shape_preserving_fix() {
-        const BEFORE: &str = "(module (func $f (result i32) i32.const 10 i32.const 0 i32.div_s))";
-        const AFTER: &str = "(module (func $f (result i32) i32.const 10 i32.const 7 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        // Non-vacuity: the obligation must be open before and the SAME site
-        // must carry a proof of safety after.
-        let s = site_of(&b, 0, "div-by-zero");
-        assert!(
-            a.advisories
-                .iter()
-                .any(|x| x.site_key == s && x.class == AdvisoryClass::LeverageableFact),
-            "after-fixture must prove the same site safe; got {:?}",
-            a.advisories
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| {
-                panic!(
-                    "a verdict must exist for the fixed site; got {:?}",
-                    rep.verdicts
-                )
-            });
-        assert_eq!(
-            v.verdict,
-            VerifyVerdict::Discharged,
-            "a sound, shape-preserving, identity-corroborated fix is a discharge: {v:?}"
-        );
-        assert_eq!(rep.count(VerifyVerdict::Uncertain), 0, "{:?}", rep.verdicts);
-        assert!(rep.gate_pass());
-        assert_eq!(rep.exit_code(), 0);
-    }
-
-    /// FEAT-065 AC7: deleting the function that contained an open obligation
-    /// is `removed-with-code` — NEVER `discharged`. Deleting the code that
-    /// carried an unproven obligation proves nothing, and an agent optimising
-    /// against a conflated verdict would learn to delete rather than to fix.
-    #[test]
-    fn feat065_ac7_deleted_function_is_removed_with_code_never_discharged() {
-        const BEFORE: &str = "(module \
-             (func $keep (param i32) (result i32) i32.const 10 local.get 0 i32.div_s) \
-             (func $gone (param i32) (result i32) i32.const 30 local.get 0 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func $keep (param i32) (result i32) i32.const 10 local.get 0 i32.div_s))";
-        let (b, _a, rep) = adjudicate(BEFORE, AFTER);
-        let s_gone = site_of(&b, 1, "div-by-zero");
-        let s_keep = site_of(&b, 0, "div-by-zero");
-        let v_gone = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s_gone && v.code == "div-by-zero")
-            .unwrap_or_else(|| {
-                panic!("deleted obligation needs a verdict; got {:?}", rep.verdicts)
-            });
-        assert_eq!(
-            v_gone.verdict,
-            VerifyVerdict::RemovedWithCode,
-            "gone-with-the-function is removal, not progress: {v_gone:?}"
-        );
-        assert_eq!(
-            rep.count(VerifyVerdict::Discharged),
-            0,
-            "deletion must NEVER read as discharged; got {:?}",
-            rep.verdicts
-        );
-        let v_keep = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s_keep && v.code == "div-by-zero")
-            .expect("kept obligation needs a verdict");
-        assert_eq!(v_keep.verdict, VerifyVerdict::StillOpenUntouched);
-    }
-
-    /// FEAT-065 AC8: an edit that turns a PROVEN-SAFE site back into an
-    /// obligation is `regressed`, and the exit code signals failure.
-    #[test]
-    fn feat065_ac8_regression_is_reported_and_fails_the_gate() {
-        const BEFORE: &str = "(module (func $f (result i32) i32.const 10 i32.const 7 i32.div_s))";
-        const AFTER: &str = "(module (func $f (result i32) i32.const 10 i32.const 0 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        // Non-vacuity: proven-safe before (and NOT open), open after.
-        let s = site_of(&b, 0, "proven-safe");
-        assert!(
-            !b.advisories
-                .iter()
-                .any(|x| x.site_key == s && x.class.is_open_obligation()),
-            "before-fixture must carry no open obligation at the safe site"
-        );
-        assert_eq!(
-            s,
-            site_of(&a, 0, "div-by-zero"),
-            "the regression must hit the SAME site"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("regression needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(v.verdict, VerifyVerdict::Regressed, "{v:?}");
-        assert!(!rep.gate_pass(), "a regression must fail the gate");
-        assert_eq!(rep.exit_code(), 1);
-    }
-
-    /// FEAT-065 AC10 (ADVERSARIAL — the case that falsified DD-021's
-    /// rationale): one same-kind operator deleted and another inserted in the
-    /// same region, leaving the group multiset byte-identical. The after-run
-    /// PROVES the surviving site safe — the exact bait the withdrawn
-    /// adjudicator took as `discharged`. The honest verdict is `uncertain`:
-    /// the operator shape changed, so positional identity cannot say whether
-    /// this is a fixed operator or a deleted one plus a safe stranger.
-    #[test]
-    fn feat065_ac10_cardinality_preserving_delete_insert_is_uncertain() {
-        const BEFORE: &str = "(module (func $g (result i32) \
-             i32.const 1 drop i32.const 10 i32.const 0 i32.div_s))";
-        const AFTER: &str = "(module (func $g (result i32) \
-             i32.const 10 i32.const 7 i32.div_s i32.const 1 drop))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        // Non-vacuity 1: the site survives BYTE-IDENTICALLY (same func ident,
-        // same region path, same kind, same ordinal) …
-        assert_eq!(
-            s,
-            site_of(&a, 0, "proven-safe"),
-            "the inserted same-kind operator must inherit the deleted one's site key"
-        );
-        // Non-vacuity 2: … and the group multiset is byte-identical across
-        // the runs — this IS the falsifying configuration.
-        let groups = |r: &AnalysisResult| {
-            let mut m: alloc::collections::BTreeMap<String, alloc::collections::BTreeSet<String>> =
-                alloc::collections::BTreeMap::new();
-            for adv in r.advisories.iter().filter(|x| !x.site_key.is_empty()) {
-                m.entry(adv.group_key.clone())
-                    .or_default()
-                    .insert(adv.site_key.clone());
-            }
-            m
-        };
-        assert_eq!(groups(&b), groups(&a), "group membership must be unchanged");
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("the obligation needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(
-            v.verdict,
-            VerifyVerdict::Uncertain,
-            "a shape-changing open→safe transition is UNCERTAIN, never discharged: {v:?}"
-        );
-        assert_eq!(
-            rep.count(VerifyVerdict::Discharged),
-            0,
-            "{:?}",
-            rep.verdicts
-        );
-    }
-
-    /// FEAT-065 AC5/AC11: an obligation whose function identity came from the
-    /// body-shape hash (`ident_survives_own_edit: false` — every function of a
-    /// STRIPPED module, FEAT-087: 10,520 of 10,520) is NEVER `discharged`,
-    /// even on the one shape where matching would technically work (a
-    /// shape-preserving immediate fix keeps the hash ident equal). The
-    /// fallback identity cannot corroborate a discharge; the AC makes the
-    /// production-shape consequence explicit rather than discovered.
-    #[test]
-    fn feat065_ac11_body_hash_identity_never_discharges() {
-        const BEFORE: &str = "(module (func (result i32) i32.const 10 i32.const 0 i32.div_s))";
-        const AFTER: &str = "(module (func (result i32) i32.const 10 i32.const 7 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        // Non-vacuity: tier-4 identity, open before, SAME site proven after —
-        // every other discharge precondition is deliberately satisfied.
-        let adv = b.advisories.iter().find(|x| x.site_key == s).unwrap();
-        assert!(
-            !adv.ident_survives_own_edit && !adv.id_build_local,
-            "fixture must sit on the body-shape-hash tier"
-        );
-        assert!(
-            a.advisories
-                .iter()
-                .any(|x| x.site_key == s && x.class == AdvisoryClass::LeverageableFact),
-            "after-fixture must prove the same site safe (the bait must be real)"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("the obligation needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(v.verdict, VerifyVerdict::Uncertain, "{v:?}");
-        assert_eq!(
-            rep.count(VerifyVerdict::Discharged),
-            0,
-            "discharged must be UNREACHABLE on the stripped/unnamed shape"
-        );
-    }
-
-    /// FEAT-065 AC4 term (2): a BUILD-LOCAL identity (shared stripped name →
-    /// raw disambiguated name, FEAT-077) is not comparable across builds, so
-    /// even a perfect-looking open→safe transition at a matching key degrades
-    /// to `uncertain`.
-    #[test]
-    fn feat065_ac4_build_local_identity_never_discharges() {
-        const BEFORE: &str = "(module \
-             (func $\"_ZN3dep7generic17haaaaaaaaaaaaaaaaE\" (result i32) \
-               i32.const 10 i32.const 0 i32.div_s) \
-             (func $\"_ZN3dep7generic17hbbbbbbbbbbbbbbbbE\" (result i32) \
-               i32.const 12 i32.const 6 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func $\"_ZN3dep7generic17haaaaaaaaaaaaaaaaE\" (result i32) \
-               i32.const 10 i32.const 7 i32.div_s) \
-             (func $\"_ZN3dep7generic17hbbbbbbbbbbbbbbbbE\" (result i32) \
-               i32.const 12 i32.const 6 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        let adv = b.advisories.iter().find(|x| x.site_key == s).unwrap();
-        assert!(
-            adv.id_build_local && adv.ident_survives_own_edit,
-            "fixture must sit on the build-local raw-name tier; got {adv:?}"
-        );
-        assert!(
-            a.advisories
-                .iter()
-                .any(|x| x.site_key == s && x.class == AdvisoryClass::LeverageableFact),
-            "after-fixture must prove the same site safe (the bait must be real)"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("the obligation needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(v.verdict, VerifyVerdict::Uncertain, "{v:?}");
-        assert_eq!(rep.count(VerifyVerdict::Discharged), 0);
-    }
-
-    /// FEAT-065 AC12 (ADVERSARIAL — pre-rework this produced ZERO verdicts):
-    /// an edit that INTRODUCES a new obligation at a site with no prior
-    /// advisory gets a verdict, and the gate fails — an agent that fixed A
-    /// while breaking B must not pass clean.
-    #[test]
-    fn feat065_ac12_introduced_obligation_gets_a_verdict_and_fails_the_gate() {
-        const BEFORE: &str = "(module (func $f (param i32) (result i32) \
-             i32.const 10 i32.const 7 i32.div_s))";
-        const AFTER: &str = "(module (func $f (param i32) (result i32) \
-             i32.const 10 i32.const 7 i32.div_s \
-             i32.const 20 local.get 0 i32.div_s i32.add))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        // Non-vacuity: the after-run must actually carry a NEW open obligation
-        // at a site the before-run has no advisory for.
-        let new_site = site_of(&a, 0, "div-by-zero");
-        assert!(
-            !b.advisories.iter().any(|x| x.site_key == new_site),
-            "the new obligation's site must have no prior advisory"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == new_site && v.code == "div-by-zero")
-            .unwrap_or_else(|| {
-                panic!(
-                    "an introduced obligation MUST get a verdict; got {:?}",
-                    rep.verdicts
-                )
-            });
-        assert!(v.introduced, "{v:?}");
-        assert!(v.before_func_index.is_none());
-        assert!(
-            !rep.gate_pass(),
-            "introducing an obligation must not pass clean"
-        );
-        assert_eq!(rep.exit_code(), 1);
-        assert_eq!(
-            rep.count(VerifyVerdict::Regressed),
-            0,
-            "the untouched safe site did not regress; got {:?}",
-            rep.verdicts
-        );
-    }
-
-    /// FEAT-065: an identity whose position moved while its body shape did NOT
-    /// change (a function inserted ahead of it shifts `func_index`) is
-    /// `moved` — informational, not progress, and not an edit signal.
-    #[test]
-    fn feat065_moved_position_shift_with_unchanged_body_is_moved() {
-        const BEFORE: &str = "(module \
-             (func $t (param i32) (result i32) i32.const 10 local.get 0 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func $pad (result i32) i32.const 1) \
-             (func $t (param i32) (result i32) i32.const 10 local.get 0 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        assert_eq!(
-            s,
-            site_of(&a, 1, "div-by-zero"),
-            "identity must survive the shift"
-        );
-        assert!(
-            !a.advisories.iter().any(|x| x.func_index == 0),
-            "the inserted pad function must itself be advisory-free"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("the obligation needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(v.verdict, VerifyVerdict::Moved, "{v:?}");
-        assert_eq!(v.before_func_index, Some(0));
-        assert_eq!(v.after_func_index, Some(1));
-        assert!(rep.gate_pass(), "moved is informational");
-    }
-
-    /// FEAT-065 / FEAT-087 consumer rule: on the body-shape-hash tier an edit
-    /// DESTROYS the identity, so the vanished before-site is `uncertain` —
-    /// NEVER `removed-with-code` (a missing key is not evidence the code is
-    /// gone). The churned after-sites surface as `introduced` and fail the
-    /// gate: on a stripped module the loop honestly cannot converge (AC5),
-    /// which must show up as a failed gate plus uncertainty, not as invented
-    /// removals.
-    #[test]
-    fn feat065_identity_churn_on_the_hash_tier_is_not_removal() {
-        const BEFORE: &str = "(module (func (result i32) i32.const 10 i32.const 0 i32.div_s))";
-        const AFTER: &str = "(module (func (result i32) nop i32.const 10 i32.const 0 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        // Non-vacuity: the shape edit must actually churn the identity — the
-        // before-site must be ABSENT from the after run.
-        assert!(
-            !a.advisories.iter().any(|x| x.site_key == s),
-            "fixture must churn the tier-4 identity (site absent after)"
-        );
-        let v = rep
-            .verdicts
-            .iter()
-            .find(|v| v.site_key == s && v.code == "div-by-zero")
-            .unwrap_or_else(|| panic!("the obligation needs a verdict; got {:?}", rep.verdicts));
-        assert_eq!(
-            v.verdict,
-            VerifyVerdict::Uncertain,
-            "a missing tier-4 key is churn, not evidence of removal: {v:?}"
-        );
-        assert_eq!(
-            rep.count(VerifyVerdict::RemovedWithCode),
-            0,
-            "no removal may be invented from identity churn; got {:?}",
-            rep.verdicts
-        );
-        assert!(
-            rep.verdicts.iter().any(|v| v.introduced),
-            "the churned after-sites must surface as introduced"
-        );
-        assert!(
-            !rep.gate_pass(),
-            "on the stripped shape the loop honestly cannot converge (AC5)"
-        );
-    }
-
-    /// FEAT-065: an AMBIGUOUS site (two byte-identical unnamed bodies share
-    /// one identity) whose population CHANGED — one copy's divisor fixed
-    /// `0 → 7`, an immediate edit the shape hash cannot see — must stay
-    /// `uncertain`: attribution of a change inside an ambiguous group is
-    /// exactly what cannot be done, and `still-open-untouched` here would tell
-    /// the agent its (real) fix touched nothing. Only an ambiguous group whose
-    /// population is unchanged WHOLESALE adjudicates to still-open (AC9 on
-    /// scry's own module: 30 verdicts sit on such sites).
-    #[test]
-    fn feat065_ambiguous_site_with_changed_population_stays_uncertain() {
-        const BEFORE: &str = "(module \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s) \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s) \
-             (func (result i32) i32.const 8 i32.const 7 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        // Non-vacuity: the site must be ambiguous in BOTH runs (the immediate
-        // edit does not change the shape hash) and the after run must carry
-        // the proven-safe bait.
-        for (r, name) in [(&b, "before"), (&a, "after")] {
-            let claimants: alloc::collections::BTreeSet<u32> = r
-                .advisories
-                .iter()
-                .filter(|x| x.site_key == s)
-                .map(|x| x.func_index)
-                .collect();
-            assert!(
-                claimants.len() > 1,
-                "the {name} run must keep the site ambiguous; got {claimants:?}"
-            );
-        }
-        assert!(
-            a.advisories
-                .iter()
-                .any(|x| x.site_key == s && x.class == AdvisoryClass::LeverageableFact),
-            "the fixed copy must be proven safe (the bait must be real)"
-        );
-        let open_verdicts: alloc::vec::Vec<_> = rep
-            .verdicts
-            .iter()
-            .filter(|v| v.site_key == s && v.code == "div-by-zero")
-            .collect();
-        assert!(
-            !open_verdicts.is_empty(),
-            "the duplicated obligations need verdicts; got {:?}",
-            rep.verdicts
-        );
-        for v in open_verdicts {
-            assert_eq!(
-                v.verdict,
-                VerifyVerdict::Uncertain,
-                "a changed ambiguous population cannot be attributed: {v:?}"
-            );
-        }
-        assert_eq!(rep.count(VerifyVerdict::Discharged), 0);
-        assert_eq!(
-            rep.count(VerifyVerdict::StillOpenUntouched),
-            0,
-            "{:?}",
-            rep.verdicts
-        );
-    }
-
-    /// FEAT-065: the count-aware regression check — one copy of a duplicated
-    /// (ambiguous) site regressing from proven-safe to open must alarm even
-    /// though a sibling copy was open all along (a presence-only check would
-    /// see `div-by-zero` already open and stay silent).
-    #[test]
-    fn feat065_regression_inside_a_duplicated_site_still_alarms() {
-        const BEFORE: &str = "(module \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s) \
-             (func (result i32) i32.const 8 i32.const 7 i32.div_s))";
-        const AFTER: &str = "(module \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s) \
-             (func (result i32) i32.const 8 i32.const 0 i32.div_s))";
-        let (b, a, rep) = adjudicate(BEFORE, AFTER);
-        let s = site_of(&b, 0, "div-by-zero");
-        // Non-vacuity: before has one open + one safe copy at the SAME key;
-        // after has two open copies.
-        let count = |r: &AnalysisResult, open: bool| {
-            r.advisories
-                .iter()
-                .filter(|x| x.site_key == s && x.class.is_open_obligation() == open)
-                .count()
-        };
-        assert!(
-            count(&b, true) >= 1 && count(&b, false) >= 1,
-            "before must mix open and safe copies at one key"
-        );
-        assert!(
-            count(&a, true) > count(&b, true),
-            "after must have MORE open copies"
-        );
-        assert!(
-            rep.count(VerifyVerdict::Regressed) >= 1,
-            "a regressed duplicate must alarm despite an open sibling; got {:?}",
-            rep.verdicts
-        );
-        assert!(!rep.gate_pass());
-    }
     /// FEAT-064 AC5, the half that was never tested. AC5 states a GENERAL
     /// property — "one operator raising several obligations gets DISTINCT ids;
     /// the site alone is not a discriminator" — and
@@ -14489,8 +13241,7 @@ mod tests {
     /// FEAT-098's causal claim, on a fixture: LLVM's bounds-check shape
     /// (`x >=u len; br_if exit`) bounds both operands, so FEAT-057's wrap gate
     /// proves `z := x + y` cannot wrap and the polyhedra learn the 3-variable
-    /// equality z = x + y no octagon can express. Checked as data
-    /// (`wrap_gate_sites` says Proven) AND as γ: the linear facts at the
+    /// equality z = x + y no octagon can express. The linear facts at the
     /// assignment admit (5, 7, 12) and reject (5, 7, 13).
     #[test]
     fn feat098_unsigned_bounds_checks_unlock_three_local_equality() {
@@ -14502,17 +13253,6 @@ mod tests {
                  local.get 0 local.get 1 i32.add local.set 2 \
                end \
                local.get 2))",
-        );
-        let site = r
-            .wrap_gate_sites
-            .iter()
-            .find(|s| s.pc == 12)
-            .expect("z := x + y reaches the wrap gate at pc 12");
-        assert_eq!(site.shape, WrapGateShape::AddLocals);
-        assert_eq!(
-            site.outcome,
-            WrapGateOutcome::Proven,
-            "x, y ∈ [0, 99] ⇒ no wrap"
         );
         assert_eq!(local_iv_at(&r, 12, 2), Interval { lo: 0, hi: 198 });
         let p12 = r
@@ -14534,36 +13274,22 @@ mod tests {
         );
     }
 
-    /// FEAT-098 AC#4 instrument, non-vacuity: the wrap-gate tally must tell
-    /// PROVEN from UNPROVEN from ALIASED on shapes that differ only in that.
-    /// Unbounded params ⇒ Unproven; SIGNED guards (refinable since FEAT-016)
-    /// ⇒ Proven; `x := x + y` ⇒ Aliased (never asked).
+    /// Found in the review of 4.0.0: an i64 parameter was published as i32.
     #[test]
-    fn feat098_wrap_gate_instrument_distinguishes_outcomes() {
-        let body = |guards: &str, dst: u32| {
-            alloc::format!(
-                "(module (func (export \"f\") (param i32 i32) (result i32) (local i32) \
-                   block {guards} \
-                     local.get 0 local.get 1 i32.add local.set {dst} \
-                   end \
-                   local.get 2))"
-            )
-        };
-        let signed = "local.get 0 i32.const 100 i32.ge_s br_if 0 \
-                      local.get 0 i32.const 0 i32.lt_s br_if 0 \
-                      local.get 1 i32.const 100 i32.ge_s br_if 0 \
-                      local.get 1 i32.const 0 i32.lt_s br_if 0";
-        let outcome = |src: String| {
-            let r = analyze_default(&src);
-            r.wrap_gate_sites
-                .iter()
-                .find(|s| s.shape == WrapGateShape::AddLocals)
-                .expect("an AddLocals site")
-                .outcome
-        };
-        assert_eq!(outcome(body("", 2)), WrapGateOutcome::Unproven);
-        assert_eq!(outcome(body(signed, 2)), WrapGateOutcome::Proven);
-        assert_eq!(outcome(body("", 0)), WrapGateOutcome::Aliased);
+    fn i64_params_and_results_are_labelled_i64() {
+        let r =
+            analyze_default("(module (func (export \"f\") (param i64) (result i64) local.get 0))");
+        assert!(!r.invariants.points.is_empty());
+        for p in &r.invariants.points {
+            for l in &p.locals {
+                assert!(matches!(l.value, AbstractValue::I64Interval(_)), "{l:?}");
+            }
+        }
+        let results = &r.function_summaries[0].result_summary;
+        assert!(
+            matches!(results[..], [AbstractValue::I64Interval(_)]),
+            "{results:?}"
+        );
     }
 
     /// FEAT-098 AC#3: γ-sweep of `refine_interval_unsigned` — the SHIPPED
