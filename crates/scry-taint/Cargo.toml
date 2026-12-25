@@ -10,10 +10,8 @@ authors.workspace = true
 # Pure library. Intentionally zero dependencies: the same source
 # compiles both into the wasm32-wasip2 wasm-lattice component
 # (#![no_std], where it backs the WIT `label-*` exports) and natively
-# into the scry-host-tests harness, so the lattice laws are
-# mechanically falsifiable on the native cargo path even while the live
-# component `analyze()` round-trip stays blocked by the wac-compose /
-# wasmtime-45 limitation. Mirrors scry-provenance.
+# into the scry-host-tests harness, so the lattice laws can
+# be tested natively. Mirrors scry-provenance.
 [lib]
 name = "scry_taint"
 path = "src/lib.rs"

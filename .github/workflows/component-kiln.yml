@@ -8,9 +8,9 @@ name: Components on kiln (advisory)
 #
 # kiln runs meld-fused components, not raw ones, so the proof-audit component
 # goes through `meld fuse --reproducible` first. Both tools are pinned to
-# covalent layer 2026.11.33 (sha256:b992dfa06750914119dc50519be3f41bb74beb214043315258c5323f61ee51de,
+# covalent layer 2026.12.5 (sha256:c132d2edadac835f12e8d718f854085b324e169a009e1dda3c003eb8a1a6c455,
 # kiln 0.9.1 and meld 0.73.0): each *_BIN_SHA256 is that layer's signed digest of
-# the x86_64-unknown-linux-gnu tool binary (`varve inspect --layer 2026.11.33
+# the x86_64-unknown-linux-gnu tool binary (`varve inspect --layer 2026.12.5
 # --json`), and the extracted binary must match it. The layer's meld is the
 # static (musl) build, kiln the glibc one, so those are the tarballs fetched;
 # each tarball is also checked against its release SHA256SUMS.txt line, which
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      COVALENT_LAYER: "2026.11.33"
+      COVALENT_LAYER: "2026.12.5"
       KILN_TAG: v0.9.1
       KILN_ASSET_SUFFIX: x86_64-unknown-linux-gnu
       KILN_TAR_SHA256: 2be8b0c9f06287a658e7be6bd51434639e5d382e58f2f4ec20b701bcc5c87af5

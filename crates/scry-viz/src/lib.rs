@@ -23,7 +23,7 @@
 //! `scry-viz` is a faithful *rendering*: it re-derives nothing and asserts
 //! nothing beyond what the `AnalysisResult` already states. Every value shown
 //! is a verbatim projection of an analyzer field. An empty operand-stack at a
-//! program point is shown as the literal "(empty)" — it is the analyzer's
+//! program point is shown as "(not reported)" — it is the analyzer's
 //! honest "no operand-stack info here" (e.g. a write-set-havoc point), not a
 //! claim that the concrete stack is empty.
 
@@ -31,13 +31,13 @@ use core::fmt::Write as _;
 
 use scry_analyze_core::{
     AbstractValue, AdvisoryClass, AnalysisResult, Diagnostic, DiagnosticSeverity, FunctionMeta,
-    FunctionStack, GapKind, HandleFindingKind, Interval, PentagonBound, Region, SecurityLabel,
-    SoundnessTag, StackBound, TaintFindingKind, TrapKind, TrapVerdict, VerifyReport, VerifyVerdict,
+    FunctionStack, GapKind, HandleFindingKind, Interval, PentagonBound, Region, SoundnessTag,
+    StackBound, TrapKind, TrapVerdict,
 };
 
 /// The hero / page title — a precise, scoped one-liner (not "verification
 /// dashboard"). Used in both the `<title>` and the `<h1>`.
-const HERO_TITLE: &str = "scry — a sound static analyzer for WebAssembly";
+const HERO_TITLE: &str = "scry — a static analyzer for WebAssembly";
 
 /// Program-points cap: the number of per-function points rendered inline in a
 /// detailed table. Above this, a function shows its first `POINTS_PER_FN_CAP`
@@ -60,9 +60,8 @@ const SECTION_ROW_CAP: usize = 100;
 /// table; the full per-point invariants are scry's library `AnalysisResult`.
 const FUNCS_WITH_DETAIL_CAP: usize = 12;
 
-/// Guidance cap: for every advisory class EXCEPT `DefiniteFault` (always shown
-/// in full — proven bugs), render at most this many rows, then a "… and N more"
-/// line. Faults are never elided.
+/// Guidance cap: render at most this many rows per advisory class, then a
+/// "… and N more" line.
 const ADVISORY_PER_CLASS_CAP: usize = 10;
 
 /// FEAT-027: metadata for one function index, if scry resolved any.
@@ -93,7 +92,9 @@ fn demangle(raw: &str) -> Shown {
             lang: Some("rust"),
         };
     }
-    if let Ok(sym) = cpp_demangle::Symbol::new(raw)
+    // Without the prefix cpp_demangle reads plain names as types: `f` is `float`.
+    if (raw.starts_with("_Z") || raw.starts_with("__Z"))
+        && let Ok(sym) = cpp_demangle::Symbol::new(raw)
         && let Ok(d) = sym.demangle()
     {
         return Shown {
@@ -232,10 +233,9 @@ pub fn render_index(site_title: &str, entries: &[IndexEntry]) -> String {
     let _ = write!(s, "<h1>{}</h1>", esc(site_title));
     s.push_str(
         "<p class=\"muted\">scry is a <strong>sound</strong> (over-approximating) \
-         static analyzer for WebAssembly core modules: it proves properties that \
-         hold on <em>every</em> run. It catches out-of-bounds / divide-by-zero / \
-         overflow traps (proven-safe vs potential), use-after-drop on component \
-         handles, and bounds on the shadow stack. A ⊤ (\"top\") or POTENTIAL-TRAP \
+         static analyzer for WebAssembly core modules. It gives a verdict on \
+         loads, stores, divisions and remainders (proven-safe or potential trap) and points out \
+         component handles that are passed on after a drop. A ⊤ (\"top\") or POTENTIAL-TRAP \
          verdict means <em>unknown</em> — never \"safe\". These pages are a \
          faithful projection of the analyzer's own output; nothing is re-derived.</p>",
     );
@@ -271,44 +271,30 @@ fn render_header(s: &mut String, r: &AnalysisResult) {
     kv(s, "schema", &r.invariants.schema);
     kv(
         s,
-        "worst-case shadow stack",
+        "stack size",
         &stack_bound(&r.stack_usage.max_stack_bytes),
     );
-    kv(
-        s,
-        "stack-pointer global",
-        &match r.stack_usage.sp_global {
-            Some(g) => format!("global {g}"),
-            None => "none (no shadow stack)".to_string(),
-        },
-    );
+    kv(s, "why there is no stack size", &r.stack_usage.reason);
     kv(
         s,
         "functions (summarized)",
         &r.function_summaries.len().to_string(),
     );
-    kv(s, "reachable from exports", &reachable.to_string());
-    kv(s, "recursive functions", &recursive.to_string());
+    kv(s, "functions that may be called", &reachable.to_string());
+    kv(s, "functions with recursion seen", &recursive.to_string());
     kv(s, "call-graph edges", &r.call_graph.len().to_string());
     kv(s, "diagnostics", &r.diagnostics.len().to_string());
     kv(s, "analysis gaps", &r.gaps.len().to_string());
     kv(s, "relational guards", &r.pentagon_facts.len().to_string());
     kv(s, "trap checks", &r.trap_checks.len().to_string());
-    kv(s, "handle faults", &r.handle_findings.len().to_string());
+    kv(
+        s,
+        "handles passed on after a drop",
+        &r.handle_findings.len().to_string(),
+    );
     kv(s, "advisories", &r.advisories.len().to_string());
     kv(s, "float facts", &r.float_facts.len().to_string());
     kv(s, "program points", &points.to_string());
-    // FEAT-034: scry's own verified fusion premises (independent of meld).
-    let vp = &r.verified_premises;
-    kv(
-        s,
-        "verified premises",
-        &format!(
-            "bounded-memory: {} · closed-world: {}",
-            if vp.bounded_memory { "yes" } else { "no" },
-            if vp.closed_world { "yes" } else { "no" },
-        ),
-    );
     s.push_str("</dl></section>");
 }
 
@@ -324,7 +310,7 @@ fn render_header(s: &mut String, r: &AnalysisResult) {
 /// 21.5% of advisories and a 0.6% proven-safe rate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvidenceKind {
-    /// Rocq, admit-free; re-checked by a required CI job (FEAT-105).
+    /// Rocq, admit-free, about a hand-written model; re-checked by a required CI job (FEAT-105).
     Mechanized,
     /// Exhaustively checked against a concrete oracle on a value grid, NOT
     /// machine-proven.
@@ -350,7 +336,9 @@ impl EvidenceKind {
     /// different failure from prose a machine cannot read, not a fix for it.
     pub fn human(self) -> &'static str {
         match self {
-            EvidenceKind::Mechanized => "Mechanized (Rocq, admit-free, CI-required)",
+            EvidenceKind::Mechanized => {
+                "Mechanized (Rocq, admit-free, CI-required), for a model of the algorithm"
+            }
             EvidenceKind::GammaSwept => "γ-sweep-validated (tested, NOT mechanized)",
             EvidenceKind::RunnableAttested => "Runnable / attested",
         }
@@ -384,10 +372,6 @@ pub const SCOPE_EVIDENCE: &[(&str, EvidenceKind)] = &[
         EvidenceKind::GammaSwept,
     ),
     (
-        "shadow-stack bound, cross-checked against a real wasmtime run",
-        EvidenceKind::RunnableAttested,
-    ),
-    (
         "release artifacts, cosign-signed",
         EvidenceKind::RunnableAttested,
     ),
@@ -397,10 +381,11 @@ pub const SCOPE_EVIDENCE: &[(&str, EvidenceKind)] = &[
 /// here: the old prose listed only the former, which read far more capable than
 /// the measurements support.
 pub const SCOPE_NOT_PROVEN: &[&str] = &[
+    "The Rocq proofs are about models of the algorithms, written by hand, not about the Rust code. Tests against real runs are what checks the code.",
     "The official-semantics proof covers i32.add, not every transfer; scry models the official semantics DIRECTLY and does not yet IMPORT the canonical WasmCert-Coq mechanization.",
-    "An `if`/`else` region is HAVOC'd by design — scry records an honest gap and proves nothing inside it. This is the single largest practical precision limit, not a corner case.",
-    "An operator outside the modelled set scrubs its whole function to top; every trap check downstream degrades to POTENTIAL-TRAP.",
-    "A disequality cannot be represented in an interval, so a `br_if` guard establishing `x != 0` does NOT refine x — the canonical div-by-zero repair is invisible to the analysis (issue #165).",
+    "An `if`/`else` region is HAVOC'd by design — scry records a gap and gives no verdict of safety inside it. This is the single largest practical precision limit, not a corner case.",
+    "At an operator outside the modelled set scry gives up on the rest of the function; every trap check after it is POTENTIAL-TRAP. Inside a skipped region such an operator is not reported.",
+    "A disequality such as a guard `x != 0` is used only for a division that reads the same local after it in straight-line code (issue #165).",
     "Linear-memory content is tracked only for singleton in-bounds i32 accesses; a loop-range fill is soundly forgotten, and any call forgets memory content.",
     "scry ships a DO-330 / ISO 26262 evidence dossier but is NOT itself a qualified tool; this dashboard makes no TQL / TCL claim.",
 ];
@@ -422,11 +407,12 @@ pub fn scope_measured(r: &AnalysisResult) -> Vec<(&'static str, usize)> {
 fn render_scope(s: &mut String, r: &AnalysisResult) {
     s.push_str(
         "<section id=\"scope\"><h2>Scope &amp; limitations</h2>\
-         <p>scry is a <strong>sound</strong> abstract interpreter: every reported \
-         invariant, bound, and PROVEN-SAFE verdict holds on all runs — it never \
-         misses a real behaviour. The price is over-approximation: \
+         <p>scry aims to be <strong>sound</strong>: a reported invariant, bound or \
+         PROVEN-SAFE verdict should hold on every run. Released versions have had \
+         bugs that broke this; they are in the changelog. The price is \
+         over-approximation: \
          <strong>⊤ (\"top\") and POTENTIAL-TRAP mean \"scry could not decide\", never \
-         \"safe\"</strong>. An analysis <em>gap</em> records where a domain gave up; \
+         \"safe\"</strong>. An analysis <em>gap</em> records where scry skipped code or lost track; \
          it asserts nothing about the code, only that scry was imprecise there.</p>\
          <h3>Evidence kinds (strongest first)</h3><ul>",
     );
@@ -472,7 +458,7 @@ fn render_functions(s: &mut String, r: &AnalysisResult) {
     }
     s.push_str(
         "<table><thead><tr><th>func</th><th>name</th><th>kind</th><th>reachable</th>\
-         <th>recursive</th><th>params</th><th>frame</th><th>max stack</th><th>points</th>\
+         <th>recursion seen</th><th>params</th><th>frame</th><th>max stack</th><th>points</th>\
          </tr></thead><tbody>",
     );
     // The `reachable` column reads `reachable_from_exports` via binary_search,
@@ -830,12 +816,12 @@ fn truncate_label(label: &str, max: usize) -> String {
 fn render_gaps(s: &mut String, r: &AnalysisResult) {
     s.push_str("<section><h2>Analysis gaps</h2>");
     if r.gaps.is_empty() {
-        s.push_str("<p class=\"empty\">No gaps — every analyzed function stayed within scry's modelled set.</p></section>");
+        s.push_str("<p class=\"empty\">No gaps recorded.</p></section>");
         return;
     }
     let _ = write!(
         s,
-        "<p>{} site(s) where scry degraded a function to \u{22a4} (gave up).</p><ul class=\"diags\">",
+        "<p>{} place(s) where scry skipped code or stopped following values.</p><ul class=\"diags\">",
         r.gaps.len(),
     );
     for g in r.gaps.iter().take(SECTION_ROW_CAP) {
@@ -920,40 +906,33 @@ fn render_trap_checks(s: &mut String, r: &AnalysisResult) {
 }
 
 /// FEAT-059/060: the remediation Guidance panel — the actionable "what to do"
-/// synthesis, prioritised by class (faults first), with a one-line summary. The
+/// synthesis, prioritised by class (obligations first), with a one-line summary. The
 /// headline view for a human; the same records feed the agent JSON schema.
 fn render_advisories(s: &mut String, r: &AnalysisResult) {
     s.push_str("<section><h2>Guidance — how to improve this code</h2>");
     if r.advisories.is_empty() {
-        s.push_str("<p class=\"empty\">No advisories — no faults, unproven obligations, precision gaps, or leverageable facts surfaced.</p></section>");
+        s.push_str("<p class=\"empty\">No advisories.</p></section>");
         return;
     }
     let count = |c: AdvisoryClass| r.advisories.iter().filter(|a| a.class == c).count();
     let _ = write!(
         s,
-        "<p><b>{}</b> real fault(s) to fix · <b>{}</b> unproven obligation(s) to prove/guard · \
+        "<p><b>{}</b> unproven obligation(s) to prove/guard · \
          <b>{}</b> analyzer precision gap(s) · <b>{}</b> leverageable fact(s).</p><ul class=\"diags\">",
-        count(AdvisoryClass::DefiniteFault),
         count(AdvisoryClass::UnprovenObligation),
         count(AdvisoryClass::PrecisionGap),
         count(AdvisoryClass::LeverageableFact),
     );
     // The boilerplate problem: on a real module, thousands of identical
-    // `UnprovenObligation` rows drown the handful of proven-fault items. So we
-    // render every `DefiniteFault` (a proven bug — never elide), but cap every
-    // OTHER class at `ADVISORY_PER_CLASS_CAP` rows and print a "… and N more"
-    // line pointing at the JSON feed, which carries the full set.
+    // `UnprovenObligation` rows drown everything else. So we cap every
+    // class at `ADVISORY_PER_CLASS_CAP` rows and print a "… and N more" line
+    // pointing at the JSON feed, which carries the full set.
     for class in [
-        AdvisoryClass::DefiniteFault,
         AdvisoryClass::UnprovenObligation,
         AdvisoryClass::PrecisionGap,
         AdvisoryClass::LeverageableFact,
     ] {
-        let cap = if class == AdvisoryClass::DefiniteFault {
-            usize::MAX
-        } else {
-            ADVISORY_PER_CLASS_CAP
-        };
+        let cap = ADVISORY_PER_CLASS_CAP;
         let total = r.advisories.iter().filter(|a| a.class == class).count();
         for a in r.advisories.iter().filter(|a| a.class == class).take(cap) {
             render_advisory_row(s, a);
@@ -973,7 +952,6 @@ fn render_advisories(s: &mut String, r: &AnalysisResult) {
 /// A machine-stable class name used in the collapse note and the JSON feed.
 fn advisory_class_name(c: AdvisoryClass) -> &'static str {
     match c {
-        AdvisoryClass::DefiniteFault => "definite-fault",
         AdvisoryClass::UnprovenObligation => "unproven-obligation",
         AdvisoryClass::PrecisionGap => "precision-gap",
         AdvisoryClass::LeverageableFact => "leverageable-fact",
@@ -990,7 +968,6 @@ fn advisory_class_name(c: AdvisoryClass) -> &'static str {
 /// The `(func_index, pc)` pair stays visible as a positional convenience.
 fn render_advisory_row(s: &mut String, a: &scry_analyze_core::Advisory) {
     let (cls, label) = match a.class {
-        AdvisoryClass::DefiniteFault => ("err", "FIX"),
         AdvisoryClass::UnprovenObligation => ("warn", "PROVE/GUARD"),
         AdvisoryClass::PrecisionGap => ("info", "PRECISION"),
         AdvisoryClass::LeverageableFact => ("info", "LEVERAGE"),
@@ -1003,8 +980,8 @@ fn render_advisory_row(s: &mut String, a: &scry_analyze_core::Advisory) {
         let _ = write!(
             s,
             "<li id=\"ob-{0}\" class=\"{cls}\"><a class=\"anchor\" href=\"#ob-{0}\" \
-             title=\"content-addressed obligation id — stable while this function\'s \
-             name and structure are (see scry#123)\">¶</a>",
+             title=\"link to this entry; its id can name another operation in \
+             another build\">¶</a>",
             esc(&a.obligation_id),
         );
         // FEAT-077 (scry#123): a build-local identity must be visibly marked —
@@ -1066,27 +1043,28 @@ fn render_advisory_row(s: &mut String, a: &scry_analyze_core::Advisory) {
     s.push_str("</li>");
 }
 
-/// FEAT-049: Component-Model handle-lifetime faults — use-after-drop /
-/// double-drop on affine resource handles (the uncontested green field).
+/// FEAT-049: Component-Model handles used or dropped again after a drop. Hints,
+/// see `HandleFinding`.
 fn render_handle_findings(s: &mut String, r: &AnalysisResult) {
-    s.push_str("<section><h2>Handle-state faults (component model)</h2>");
+    s.push_str("<section><h2>Handles passed on after a drop (component model)</h2>");
     if r.handle_findings.is_empty() {
-        s.push_str("<p class=\"empty\">No use-after-drop / double-drop faults.</p></section>");
+        s.push_str("<p class=\"empty\">None found. scry looks at straight-line code only, so this proves nothing.</p></section>");
         return;
     }
     let _ = write!(
         s,
-        "<p>{} handle-lifetime fault(s).</p><ul class=\"diags\">",
+        "<p>{} place(s) where a local is passed on after a drop. A fault only if the code runs \
+         and the number still stands for the dropped handle.</p><ul class=\"diags\">",
         r.handle_findings.len(),
     );
     for h in r.handle_findings.iter().take(SECTION_ROW_CAP) {
         let kind = match h.kind {
-            HandleFindingKind::UseAfterDrop => "use-after-drop",
-            HandleFindingKind::DoubleDrop => "double-drop",
+            HandleFindingKind::UseAfterDrop => "possible use-after-drop",
+            HandleFindingKind::DoubleDrop => "possible double-drop",
         };
         let _ = write!(
             s,
-            "<li class=\"err\"><span class=\"sev\">{kind}</span> \
+            "<li class=\"warn\"><span class=\"sev\">{kind}</span> \
              <code>fn{}:{}</code> local{} via {}</li>",
             h.func_index,
             h.pc,
@@ -1095,7 +1073,7 @@ fn render_handle_findings(s: &mut String, r: &AnalysisResult) {
         );
     }
     s.push_str("</ul>");
-    cap_note(s, r.handle_findings.len(), "handle faults");
+    cap_note(s, r.handle_findings.len(), "handles");
     s.push_str("</section>");
 }
 
@@ -1132,8 +1110,8 @@ fn render_float_facts(s: &mut String, r: &AnalysisResult) {
 }
 
 /// FEAT-044: proven Pentagons strict relations — the `index < length` guards
-/// scry recorded for an `if` then-region. Rendered as structured data (the
-/// relational facts OOB-trap detection consumes), not silence.
+/// scry recorded for an `if` then-region. Rendered as structured data. No trap
+/// verdict uses them yet.
 fn render_pentagon_facts(s: &mut String, r: &AnalysisResult) {
     s.push_str("<section><h2>Relational guards (pentagons)</h2>");
     if r.pentagon_facts.is_empty() {
@@ -1142,8 +1120,8 @@ fn render_pentagon_facts(s: &mut String, r: &AnalysisResult) {
     }
     let _ = write!(
         s,
-        "<p>{} proven strict relation(s) (<code>x &lt; bound</code>) guarding an \
-         <code>if</code> region.</p><ul class=\"diags\">",
+        "<p>{} proven strict relation(s) (<code>x &lt; bound</code>) at the \
+         start of an <code>if</code> region.</p><ul class=\"diags\">",
         r.pentagon_facts.len(),
     );
     for f in r.pentagon_facts.iter().take(SECTION_ROW_CAP) {
@@ -1210,42 +1188,27 @@ fn cap_note(s: &mut String, total: usize, what: &str) {
 /// FEAT-030: taint (noninterference) findings. Rendered only when there ARE
 /// findings — the scry-viz CLI runs with no taint policy, so the common case is
 /// empty and a section would be noise; when present, each finding is a faithful
-/// projection (escaped). A finding means a High (secret-dependent) value
-/// reached a Low (public) sink.
+/// projection (escaped). A finding means that scry cannot rule out a
+/// dependence on a secret.
 fn render_taint(s: &mut String, r: &AnalysisResult) {
     if r.taint_findings.is_empty() {
         return;
     }
-    s.push_str("<section><h2>Taint findings (noninterference)</h2>");
+    s.push_str("<section><h2>Results that may depend on a secret</h2>");
     s.push_str(
-        "<table><thead><tr><th>func</th><th>pc</th><th>kind</th>\
-         <th>source → sink</th><th>message</th></tr></thead><tbody>",
+        "<table><thead><tr><th>func</th><th>pc</th>\
+         <th>message</th></tr></thead><tbody>",
     );
     for f in &r.taint_findings {
-        let kind = match f.kind {
-            TaintFindingKind::HighResultExplicit => "explicit flow",
-            TaintFindingKind::HighResultImplicit => "implicit flow",
-        };
         let _ = write!(
             s,
-            "<tr><td>{}</td><td>{}</td><td><span class=\"badge err\">{kind}</span></td>\
-             <td>{} → {}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
             fn_link(r, f.func_index),
             f.pc,
-            label(&f.source_label),
-            label(&f.sink_label),
             esc(&f.message),
         );
     }
     s.push_str("</tbody></table></section>");
-}
-
-/// A security label (`High`/`Low`) as a small styled span.
-fn label(l: &SecurityLabel) -> &'static str {
-    match l {
-        SecurityLabel::High => "<span class=\"warn\">High</span>",
-        SecurityLabel::Low => "<span class=\"ok\">Low</span>",
-    }
 }
 
 /// FEAT-030: component provenance (FEAT-002) — the meld fusion origin map.
@@ -1254,7 +1217,8 @@ fn label(l: &SecurityLabel) -> &'static str {
 fn render_provenance(s: &mut String, r: &AnalysisResult) {
     let Some(prov) = &r.provenance else { return };
     s.push_str("<section><h2>Component provenance</h2>");
-    // FEAT-032: the fusion premises meld asserts by construction (v3 header).
+    // FEAT-032: the fusion premises as the section claims them. scry checks only that a
+    // module claimed to have bounded memory has no `memory.grow`.
     let yn = |b: bool| {
         if b {
             "<span class=\"ok\">yes</span>"
@@ -1264,8 +1228,8 @@ fn render_provenance(s: &mut String, r: &AnalysisResult) {
     };
     let _ = write!(
         s,
-        "<dl><dt>fusion premises</dt><dd>bounded-memory: {} · closed-world: {}</dd>\
-         <dt>fused module sha256</dt><dd><code>{}</code></dd></dl>",
+        "<dl><dt>claimed by the section; scry checks only the first, by looking for memory.grow</dt><dd>bounded-memory: {} · closed-world: {}</dd>\
+         <dt>fused module sha256 (claimed, not compared)</dt><dd><code>{}</code></dd></dl>",
         yn(prov.premises.bounded_memory),
         yn(prov.premises.closed_world),
         hex32(&prov.fused_module_sha256),
@@ -1275,8 +1239,8 @@ fn render_provenance(s: &mut String, r: &AnalysisResult) {
         return;
     }
     s.push_str(
-        "<p class=\"muted\">meld fusion origin map: each fused function traced \
-         to its source component, original index, and code range.</p>",
+        "<p class=\"muted\">Origins as the section states them, not checked by scry: source \
+         component, original index, and code range.</p>",
     );
     s.push_str(
         "<table><thead><tr><th>fused func</th><th>component</th>\
@@ -1375,11 +1339,11 @@ fn render_points(s: &mut String, r: &AnalysisResult) {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // FEAT-023: the abstract operand stack. Empty is shown as "(empty)"
+            // FEAT-023: the abstract operand stack. Empty is shown as "(not reported)"
             // — the analyzer's honest "no operand-stack info here", not a claim
             // that the concrete stack is empty.
             let stack = if p.operand_stack.is_empty() {
-                "<span class=\"empty\">(empty)</span>".to_string()
+                "<span class=\"empty\">(not reported)</span>".to_string()
             } else {
                 p.operand_stack
                     .iter()
@@ -1389,7 +1353,8 @@ fn render_points(s: &mut String, r: &AnalysisResult) {
             };
             // FEAT-062: the tracked linear-memory content (FEAT-058). Empty is
             // shown as "(⊤)" — the analyzer's honest "no content tracked here",
-            // not a claim that memory is empty. A single-byte cell [o,o+1) (the
+            // not a claim that memory is empty. The value is the i32 loaded at that
+            // offset. A single-offset cell [o,o+1) (the
             // strong-store case) renders as "@o"; a wider cell as "[lo, hi)".
             let mem = if p.memory.is_empty() {
                 "<span class=\"empty\">(⊤)</span>".to_string()
@@ -1576,19 +1541,14 @@ fn esc(raw: &str) -> String {
 /// means the three identity keys are unique within THIS analysis but NOT
 /// comparable across builds (the function's stripped name is shared by
 /// another function, so the raw, disambiguated — and churning — name is
-/// hashed). A consumer diffing two runs must skip such advisories rather than
-/// read the churn as discharged/new obligations.
+/// hashed). Unmarked keys are not safe to compare either: an inserted
+/// operator of the same kind can take over a key.
 ///
 /// v4 (FEAT-087, scry#122 item 2) adds `ident_survives_own_edit`, a SECOND and
 /// INDEPENDENT identity bit: `false` means the function is unnamed, so its
 /// identity is a hash of its own body and ANY edit to that function moves the
-/// keys. Such an advisory is still cross-build comparable (`id_build_local` is
-/// `false` — the hash is deterministic), which is exactly why one bit could not
-/// carry both facts. A consumer may read a missing key as evidence the site is
-/// gone ONLY when `!id_build_local && ident_survives_own_edit`; otherwise the
-/// honest verdict is `uncertain`, never `discharged`. On a STRIPPED module this
-/// tier is the whole population — measured 10,520 of 10,520 obligations on
-/// scry's own binary.
+/// keys. (`id_build_local` is `false`: the hash is deterministic.) A missing key is never evidence that the site is gone or
+/// fixed, whatever these two bits say.
 ///
 /// v6 (FEAT-071) adds `scope`: the evidence kind behind each capability, the
 /// enumerated not-proven list, and the measured shape of THIS analysis. The
@@ -1598,23 +1558,26 @@ fn esc(raw: &str) -> String {
 /// none of the dominant measured ones.
 ///
 /// v5 (FEAT-090, scry#122 item 2 follow-on) adds `identity_moved_not_evidence`
-/// to the DELTA feed ([`render_delta_json`]): the count of sites present in
+/// to the DELTA feed: the count of sites present in
 /// exactly one run whose identity does not survive its own edit — rows whose
 /// vanish/appear is NOT evidence the site came or went. The guidance feed's
 /// advisory shape is UNCHANGED from v4; the version is shared by both feeds,
 /// so it moves once.
 ///
-/// v7 (FEAT-065, REQ-021) adds a third feed kind: the VERIFY feed
-/// ([`render_verify_json`]), the adjudicated verdict distribution of
-/// `verify_against`. The guidance and delta feed shapes are unchanged from v6.
-pub const GUIDANCE_SCHEMA_VERSION: u32 = 7;
+/// v7 (FEAT-065) added a third feed kind, the VERIFY feed. scry 4.0.0 writes
+/// neither the DELTA nor the VERIFY feed.
+///
+/// v8 (scry 4.0.0): the class `definite-fault` and the code `unbounded-stack` are
+/// gone, `use-after-drop` and `double-drop` are now `possible-use-after-drop` and
+/// `possible-double-drop`, and a gap's `op` can be a phrase.
+pub const GUIDANCE_SCHEMA_VERSION: u32 = 8;
 
 /// Serialize the actionable findings as a machine-consumable JSON document — the
 /// feed an AI-agent consumer reads instead of scraping the (now capped) HTML.
 ///
 /// Shape: a top-level object
-/// `{ "guidance_schema": 5, "module_sha256": "…", "schema": "…",
-///    "advisories": [ … ], "trap_checks": [ … ] }`.
+/// `{ "guidance_schema": 8, "module_sha256": "…", "schema": "…",
+///    "scope": { … }, "advisories": [ … ], "trap_checks": [ … ] }`.
 ///
 /// FEAT-068: `guidance_schema` is an explicit integer version. v1 (the v3.2.2
 /// feed) had none, so a consumer could not tell a field's ABSENCE from an old
@@ -1911,14 +1874,14 @@ mod tests {
     fn renders_empty_operand_stack_honestly() {
         // `local.get 0; local.set 0` drains the stack, so the point emitted
         // after `local.set` has an empty operand stack — it must render as
-        // "(empty)", not be silently dropped or mislabelled.
+        // "(not reported)", not be silently dropped or mislabelled.
         let r = analyze_wat(
             "(module (func (export \"run\") (param i32) \
              local.get 0 local.set 0))",
         );
         let html = render_html(&r, "drain");
         assert!(
-            html.contains("(empty)"),
+            html.contains("(not reported)"),
             "empty operand stack rendered honestly"
         );
     }
@@ -2146,10 +2109,10 @@ mod tests {
         let r = scry_analyze_core::analyze(bytes, cfg).unwrap();
         assert!(!r.taint_findings.is_empty(), "policy must yield a finding");
         let html = render_html(&r, "taint");
-        assert!(html.contains("Taint findings"), "taint section present");
-        assert!(html.contains("explicit flow"), "finding kind shown");
-        assert!(html.contains(">High<"), "source label shown");
-        assert!(html.contains(">Low<"), "sink label shown");
+        assert!(
+            html.contains("may depend on a secret"),
+            "taint section present"
+        );
     }
 
     fn alloc_vec(x: u32) -> Vec<u32> {
@@ -2163,7 +2126,7 @@ mod tests {
         let r = analyze_wat("(module (func (export \"run\") nop))");
         let html = render_html(&r, "plain");
         assert!(
-            !html.contains("Taint findings"),
+            !html.contains("may depend on a secret"),
             "no taint section when empty"
         );
         assert!(
@@ -2240,7 +2203,7 @@ mod tests {
         assert!(!html.contains("verification dashboard"), "retitled");
         // Precise, scoped claims present.
         assert!(
-            html.contains("sound static analyzer for WebAssembly"),
+            html.contains("static analyzer for WebAssembly"),
             "hero states the scoped claim"
         );
         assert!(
@@ -2596,209 +2559,6 @@ mod tests {
         );
     }
 
-    /// The delta's own vacuity check: comparing a module with ITSELF must
-    /// report nothing changed. A delta that "found changes" here would make
-    /// every later number meaningless.
-    #[test]
-    fn feat072_delta_of_a_module_with_itself_reports_no_change() {
-        let r = analyze_wat(DIV_A);
-        let d = compute_delta(&r, &r);
-        assert!(
-            d.sites_before() > 0,
-            "fixture must produce sites to compare"
-        );
-        assert_eq!(d.changed(), 0, "self-comparison must show no change");
-        assert_eq!(d.only_before(), 0, "self-comparison loses no site");
-        assert_eq!(d.only_after(), 0, "self-comparison gains no site");
-        assert_eq!(d.unchanged(), d.sites_before(), "every site unchanged");
-        assert_eq!(d.ordinal_stable_changes(), 0);
-    }
-
-    /// The DUAL check — without it, "no changes" could silently be the result
-    /// of a broken match rather than of two equivalent modules.
-    #[test]
-    fn feat072_delta_of_known_different_modules_is_non_empty() {
-        // Same site, but the divisor is now a non-zero constant, so the
-        // div-by-zero obligation is discharged into a proven-safe fact.
-        let before = analyze_wat(DIV_A);
-        let after = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) \
-             i32.const 10 i32.const 2 i32.div_s))",
-        );
-        assert_ne!(
-            before.invariants.module_sha256, after.invariants.module_sha256,
-            "fixtures must differ"
-        );
-        let d = compute_delta(&before, &after);
-        assert!(
-            d.changed() > 0 || d.only_before() > 0 || d.only_after() > 0,
-            "a real edit must show up somewhere in the delta; got {d:?}"
-        );
-    }
-
-    /// The soundness carve-out. Aliasing needs a same-kind SIBLING in the same
-    /// ordinal domain (`ObligationId.v: survivor_inherits_deleted_identity`),
-    /// so a singleton domain is provably alias-free and a populated one is not.
-    #[test]
-    fn feat072_ordinal_stable_requires_a_singleton_domain() {
-        let one = analyze_wat(DIV_A);
-        let d1 = compute_delta(&one, &one);
-        assert!(
-            d1.ordinal_stable() > 0,
-            "a lone div_s has no same-kind sibling, so it is ordinal-stable"
-        );
-        assert_eq!(
-            d1.not_excluded(),
-            0,
-            "…and nothing in that module should be flagged"
-        );
-
-        // Two same-kind operators in one region share an ordinal domain, so a
-        // deletion could shift ordinals within it.
-        let two = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) \
-             i32.const 10 local.get 0 i32.div_s local.get 0 i32.div_s))",
-        );
-        let d2 = compute_delta(&two, &two);
-        assert!(
-            d2.not_excluded() > 0,
-            "two same-kind sites must NOT be reported ordinal-stable"
-        );
-        assert_eq!(
-            d2.ordinal_stable(),
-            0,
-            "no site in a populated domain may be reported ordinal-stable"
-        );
-    }
-
-    /// The page's own arithmetic must add up. This caught a real defect: the
-    /// moved-sites table filtered on `changed()` (true for gone and new rows
-    /// too) while the summary counted in-place changes only, so a page could
-    /// announce "7633 changed" above a summary saying "0 changed". Conflating
-    /// vanished / new / changed is exactly how a delta misleads.
-    #[test]
-    fn feat072_moved_rows_reconcile_with_the_summary_counts() {
-        let before = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) \
-             i32.const 10 local.get 0 i32.div_s) \
-             (func (export \"b\") (param i32) (result i32) \
-             i32.const 7 local.get 0 i32.div_s))",
-        );
-        // `b` is gone entirely, and `a`'s divisor becomes a non-zero constant.
-        let after = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) \
-             i32.const 10 i32.const 2 i32.div_s))",
-        );
-        let d = compute_delta(&before, &after);
-        let moved = d.rows.iter().filter(|r| r.changed()).count();
-        assert_eq!(
-            moved,
-            d.only_before() + d.only_after() + d.changed(),
-            "every moved row must be exactly one of gone / new / changed-in-place"
-        );
-        // Non-vacuity: this fixture must actually move something, or the
-        // identity above holds trivially at 0 == 0.
-        assert!(moved > 0, "the fixture must move at least one site");
-        // And the three buckets must be disjoint by construction.
-        for r in d.rows.iter().filter(|r| r.changed()) {
-            let gone = !r.codes_before.is_empty() && r.codes_after.is_empty();
-            let new = r.codes_before.is_empty() && !r.codes_after.is_empty();
-            let inplace = r.in_both();
-            assert_eq!(
-                u8::from(gone) + u8::from(new) + u8::from(inplace),
-                1,
-                "a moved row must fall in exactly one bucket: {r:?}"
-            );
-        }
-    }
-
-    /// The limitation `OrdinalStable` does NOT cover, pinned so it cannot be
-    /// forgotten or silently "fixed" without updating the page's disclosure.
-    ///
-    /// `group_key` hashes the region PATH, and a path is a sibling index at its
-    /// depth. Delete a whole region and its later siblings renumber, so a
-    /// surviving region moves into the deleted one's path and its sole operator
-    /// inherits the entire key — while BOTH domains stay singletons and the
-    /// ordinal check therefore sees nothing.
-    ///
-    /// Here the unsafe `div_s` is deleted along with its block, and the
-    /// proven-safe `div_s` from the next block takes its identity. From the
-    /// keys alone that is indistinguishable from the obligation being fixed.
-    /// This is `survivor_inherits_deleted_identity` one level up the key.
-    #[test]
-    fn feat072_region_shift_is_not_certified_as_identity_held() {
-        let before = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) (local i32) \
-             (block i32.const 10 local.get 0 i32.div_s local.set 1) \
-             (block i32.const 10 i32.const 2 i32.div_s local.set 1) \
-             local.get 1))",
-        );
-        // The FIRST block — the one carrying the unproven obligation — is gone.
-        let after = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) (local i32) \
-             (block i32.const 10 i32.const 2 i32.div_s local.set 1) \
-             local.get 1))",
-        );
-        let d = compute_delta(&before, &after);
-
-        // CHARACTERIZATION, not an endorsement: the ordinal check cannot see a
-        // region-path shift, so the survivor IS reported ordinal-stable and the
-        // change IS counted. Pinned deliberately. If a future change makes this
-        // 0, that is an improvement — and this test must fail so that the
-        // page's disclosure is updated in the same commit rather than left
-        // warning about a hazard that no longer exists.
-        assert_eq!(
-            d.ordinal_stable_changes(),
-            1,
-            "known limitation: a region-path shift is invisible to the ordinal check"
-        );
-
-        // What MUST hold: the page has to disclose it. A number the reader
-        // cannot calibrate is worse than no number.
-        let html = render_delta_html(&d, "region shift").to_lowercase();
-        assert!(
-            html.contains("region"),
-            "the page must disclose the region-path hazard"
-        );
-        assert!(
-            html.contains("not a certificate") || html.contains("not certif"),
-            "the page must say plainly that ordinal-stable is not a certificate"
-        );
-    }
-
-    /// DD-022, enforced mechanically: the published page must not make a
-    /// verdict claim while scry#122 is open. Checked by grepping the rendered
-    /// output, not by reviewer discipline.
-    #[test]
-    fn feat072_delta_page_makes_no_verdict_claim() {
-        let before = analyze_wat(DIV_A);
-        let after = analyze_wat(
-            "(module (func (export \"a\") (param i32) (result i32) \
-             i32.const 10 i32.const 2 i32.div_s))",
-        );
-        let html = render_delta_html(&compute_delta(&before, &after), "delta");
-        let lower = html.to_lowercase();
-        for banned in ["discharg", "verified fix", "obligation closed"] {
-            assert!(
-                !lower.contains(banned),
-                "the delta page must not claim {banned:?} while scry#122 is open"
-            );
-        }
-        // It must instead say what it DOES claim, and cite the refutation.
-        assert!(
-            lower.contains("alias-free"),
-            "the honest headline must appear"
-        );
-        assert!(
-            lower.contains("scry#122"),
-            "the page must cite the refutation"
-        );
-        // The machine feed must be equally explicit.
-        let json = render_delta_json(&compute_delta(&before, &after));
-        assert!(json.contains("\"adjudicated\":false"));
-        assert!(!json.to_lowercase().contains("discharg"));
-    }
-
     // ── FEAT-077 (scry#123): surfacing build-local identity ─────────────────
 
     /// A module reaching BOTH identity tiers: two monomorphizations sharing a
@@ -2881,35 +2641,6 @@ mod tests {
             "a stable id must NOT carry the build-local marking"
         );
     }
-
-    /// FEAT-077: the delta view compares runs BY identity, so it is exactly
-    /// where a build-local id would be misread — a churned raw name shows up
-    /// as one site vanishing and an unrelated one appearing. The row and the
-    /// summaries must carry the flag, and the page must disclose it.
-    #[test]
-    fn delta_carries_build_local() {
-        let r = mixed_tier_result();
-        let d = compute_delta(&r, &r);
-        assert!(
-            d.rows.iter().any(|row| row.build_local),
-            "a build-local site must be flagged in the delta rows"
-        );
-        assert!(
-            d.rows.iter().any(|row| !row.build_local),
-            "a stable site must not be flagged"
-        );
-        assert!(d.build_local_sites() >= 1, "summary count must see it");
-        let json = render_delta_json(&d);
-        assert!(
-            json.contains("\"build_local_sites\":"),
-            "delta JSON must carry the build-local count"
-        );
-        let html = render_delta_html(&d, "t").to_lowercase();
-        assert!(
-            html.contains("build-local"),
-            "the delta page must disclose that some identities are build-local"
-        );
-    }
     /// FEAT-087 (scry#122 item 2): the feed must carry the SECOND identity bit,
     /// and carry it as a BIT — both values observable in ONE document, or a
     /// consumer cannot tell a computed field from a constant.
@@ -2967,186 +2698,6 @@ mod tests {
         );
     }
 
-    // ── FEAT-090 (scry#122 item 2): the delta view carries the second bit ───
-
-    /// A named (tier 1, identity survives its own edit) plus an unnamed
-    /// (tier 4, body-shape hash — identity moves on its own edit) function.
-    const NAMED_PLUS_UNNAMED: &str = "(module \
-        (func $compute (param i32) (result i32) \
-          i32.const 10 local.get 0 i32.div_s) \
-        (func (param i32) (result i32) \
-          i32.const 20 local.get 0 i32.div_s))";
-
-    /// The same module with the unnamed function removed.
-    const NAMED_ONLY: &str = "(module \
-        (func $compute (param i32) (result i32) \
-          i32.const 10 local.get 0 i32.div_s))";
-
-    /// FEAT-090: the delta compares runs BY identity, and a body-shape-hash
-    /// identity moves on ANY edit to its own function — so the delta page is
-    /// exactly where that limitation would be misread as a removal. This is
-    /// the discriminating oracle: a delta holding BOTH a surviving and a
-    /// non-surviving row, asserted to DIFFER on the new field. A delta in
-    /// which the two agree is a constant, not a bit.
-    #[test]
-    fn feat090_delta_rows_differ_on_ident_survives_own_edit() {
-        let r = analyze_wat(NAMED_PLUS_UNNAMED);
-        // Anti-vacuity preconditions: the fixture must actually reach both
-        // tiers, or every assertion below passes without testing anything.
-        assert!(
-            r.advisories
-                .iter()
-                .any(|a| !a.site_key.is_empty() && a.ident_survives_own_edit),
-            "fixture must produce a site whose identity survives its own edit"
-        );
-        assert!(
-            r.advisories
-                .iter()
-                .any(|a| !a.site_key.is_empty() && !a.ident_survives_own_edit),
-            "fixture must produce a site whose identity moves on its own edit"
-        );
-        let d = compute_delta(&r, &r);
-        assert!(
-            d.rows.iter().any(|row| row.ident_survives_own_edit),
-            "the named tier's delta row must carry ident_survives_own_edit = true"
-        );
-        assert!(
-            d.rows.iter().any(|row| !row.ident_survives_own_edit),
-            "the unnamed (body-shape-hash) tier's delta row must carry \
-             ident_survives_own_edit = false"
-        );
-    }
-
-    /// FEAT-090: `identity_moved_not_evidence` counts ONLY the rows present in
-    /// exactly one run whose identity does not survive its own edit. A
-    /// vanished row with a name-derived identity must NOT count — otherwise
-    /// the accessor is `only_before()` under a new name — and neither must a
-    /// row present in both runs.
-    #[test]
-    fn feat090_identity_moved_count_licenses_nothing_and_counts_precisely() {
-        // before: named + unnamed; after: the unnamed function deleted. Its
-        // site is "gone" — but its identity moves on its own edit, so that
-        // vanish licenses no removal claim, and the count must say so.
-        let d = compute_delta(&analyze_wat(NAMED_PLUS_UNNAMED), &analyze_wat(NAMED_ONLY));
-        assert!(
-            d.only_before() >= 1,
-            "precondition: deleting the unnamed function must vanish a site"
-        );
-        assert_eq!(
-            d.identity_moved_not_evidence(),
-            1,
-            "exactly the vanished body-shape-hash site must be counted"
-        );
-        // Control: a vanished NAMED site (identity survives its own edit) is
-        // real evidence-grade churn and must NOT be counted.
-        let two_named = analyze_wat(
-            "(module \
-               (func $compute (param i32) (result i32) \
-                 i32.const 10 local.get 0 i32.div_s) \
-               (func $other (param i32) (result i32) \
-                 i32.const 20 local.get 0 i32.div_s))",
-        );
-        let d2 = compute_delta(&two_named, &analyze_wat(NAMED_ONLY));
-        assert!(
-            d2.only_before() >= 1,
-            "precondition: deleting $other must vanish a site"
-        );
-        assert_eq!(
-            d2.identity_moved_not_evidence(),
-            0,
-            "a vanished name-derived identity survives its own edit and must \
-             not land in the not-evidence bucket"
-        );
-    }
-
-    /// FEAT-090 polarity: `ident_survives_own_edit` is a POSITIVE predicate,
-    /// so it must accumulate CONJUNCTIVELY (`&=`) — one non-surviving advisory
-    /// poisons the site. Accumulating with `|=` the way the negative-polarity
-    /// `build_local` does would report a mixed site as surviving, which
-    /// over-claims. The mix is built synthetically (one `site_key`, two
-    /// advisories disagreeing on the bit) so the wrong polarity cannot pass.
-    #[test]
-    fn feat090_mixed_site_accumulates_conjunctively() {
-        let mut r = analyze_wat("(module (func (export \"run\") nop))");
-        let mk = |survives: bool, pc: u32| scry_analyze_core::Advisory {
-            func_index: 0,
-            pc,
-            class: AdvisoryClass::UnprovenObligation,
-            code: "div-by-zero".into(),
-            detail: "divisor may be zero".into(),
-            suggested_action: "guard it".into(),
-            verification: "re-run scry".into(),
-            counterexample: None,
-            obligation_id: format!("ob-{pc}"),
-            site_key: "site-mixed".into(),
-            group_key: "grp-mixed".into(),
-            id_build_local: false,
-            ident_survives_own_edit: survives,
-        };
-        r.advisories.push(mk(true, 1));
-        r.advisories.push(mk(false, 2));
-        let d = compute_delta(&r, &r);
-        let row = d
-            .rows
-            .iter()
-            .find(|row| row.site_key == "site-mixed")
-            .expect("the synthetic site must appear in the delta");
-        assert!(
-            !row.ident_survives_own_edit,
-            "one non-surviving advisory must poison the site: a disjunctive \
-             (`|=`) accumulator would report true here"
-        );
-    }
-
-    /// FEAT-090: the machine feed must carry the summary count, and the
-    /// schema version must say the field exists (FEAT-068 discipline: a
-    /// consumer must be able to tell an old producer from a zero count).
-    #[test]
-    fn feat090_delta_json_carries_identity_moved_count_and_v5_schema() {
-        let json = render_delta_json(&compute_delta(
-            &analyze_wat(NAMED_PLUS_UNNAMED),
-            &analyze_wat(NAMED_ONLY),
-        ));
-        assert!(
-            schema_at_least(&json, 5),
-            "identity_moved_not_evidence is a new delta field — the schema \
-             version must be bumped to 5"
-        );
-        // The expected value is pinned from the FIXTURE (exactly one unnamed
-        // site vanished), never read back from the accessor that emitted it.
-        assert!(
-            json.contains("\"identity_moved_not_evidence\":1"),
-            "the delta feed must carry the not-evidence count; got: {json}"
-        );
-    }
-
-    /// FEAT-090: the delta PAGE must disclose the bucket in prose — a reader
-    /// of the page alone (FEAT-087's declared residual) must be told that a
-    /// vanish on the body-shape-hash tier is not evidence the site went away.
-    #[test]
-    fn feat090_delta_page_discloses_identity_moved_bucket() {
-        let html = render_delta_html(
-            &compute_delta(&analyze_wat(NAMED_PLUS_UNNAMED), &analyze_wat(NAMED_ONLY)),
-            "t",
-        )
-        .to_lowercase();
-        assert!(
-            html.contains("identity may have moved — not evidence"),
-            "the bucket must exist as its own section, headed by what it means"
-        );
-        assert!(
-            html.contains("id moves on own edit"),
-            "the page must name the tier the way the guidance page does"
-        );
-        // The new section must not smuggle in verdict vocabulary — the
-        // FEAT-072 no-verdict guard extends to it.
-        for banned in ["discharg", "verified fix", "obligation closed"] {
-            assert!(
-                !html.contains(banned),
-                "the delta page must not claim {banned:?} while scry#122 is open"
-            );
-        }
-    }
     /// FEAT-071 (REQ-021): the scope must reach an agent as DATA, and the page
     /// and the feed must be generated from ONE source so they cannot drift.
     ///
@@ -3202,704 +2753,140 @@ mod tests {
         }
     }
 
-    /// FEAT-065 (REQ-021): the VERIFY feed carries the ADJUDICATED verdict
-    /// distribution — `"adjudicated":true`, unlike the delta feed — and lists
-    /// EVERY verdict class explicitly even at zero, because a silently absent
-    /// class is exactly how a distribution shift hides (the AC demands a
-    /// newly-silent class be explained, which requires it be visible).
+    // ── What the page says, compared with what scry knows ──────────────────
+
+    fn page(src: &str) -> String {
+        render_html(&analyze_wat(src), "t")
+    }
+
+    /// scry proves a division safe behind such a guard, so the list of limits
+    /// must not say that it cannot.
     #[test]
-    fn feat065_verify_feed_reports_the_adjudicated_distribution() {
+    fn limits_do_not_deny_what_scry_proves() {
         let r = analyze_wat(
-            "(module (func $open (param i32) (result i32) \
-               local.get 0 local.get 0 i32.div_s))",
-        );
-        let rep = scry_analyze_core::verify_against(&r, &r);
-        // Non-vacuity: the self-comparison must actually adjudicate the
-        // fixture's open obligations (div-by-zero + signed-overflow).
-        assert!(
-            rep.verdicts.len() >= 2,
-            "fixture must yield >=2 verdicts; got {:?}",
-            rep.verdicts
-        );
-        let json = render_verify_json(&rep);
-        assert!(json.contains("\"kind\":\"verify\""), "{json}");
-        assert!(
-            json.contains("\"adjudicated\":true"),
-            "the verify feed IS adjudicated (FEAT-065), unlike the delta feed: {json}"
+            "(module (func (export \"f\") (param i32) (result i32) \
+               block local.get 0 i32.eqz br_if 0 \
+                 i32.const 7 local.get 0 i32.div_u return end i32.const 0))",
         );
         assert!(
-            json.contains(&format!("\"still-open-untouched\":{}", rep.verdicts.len())),
-            "self-comparison: every verdict is still-open-untouched: {json}"
+            r.trap_checks
+                .iter()
+                .any(|t| t.kind == TrapKind::DivByZero && t.verdict == TrapVerdict::ProvenSafe)
         );
-        // Every class visible, including the zero ones.
-        for cls in [
-            "discharged",
-            "still-open-after-edit",
-            "regressed",
-            "moved",
-            "removed-with-code",
-            "uncertain",
-        ] {
-            assert!(
-                json.contains(&format!("\"{cls}\":0")),
-                "verdict class {cls:?} must be listed explicitly at zero: {json}"
-            );
+        for item in SCOPE_NOT_PROVEN {
+            assert!(!item.contains("invisible to the analysis"), "{item}");
         }
-        assert!(json.contains("\"gate_pass\":true"), "{json}");
-        assert!(json.contains("\"exit_code\":0"), "{json}");
-        assert!(json.contains("\"introduced\":0"), "{json}");
-        assert!(
-            schema_at_least(&json, 7),
-            "the verify feed must declare the schema that introduced it: {json}"
+    }
+
+    /// Two versions of scry had verdicts that were false, so the pages state the
+    /// aim, not a promise.
+    #[test]
+    fn pages_promise_no_perfection() {
+        let site = render_index("site", &[]);
+        for html in [page("(module (func (export \"f\")))"), site] {
+            for words in [
+                "holds on all runs",
+                "never misses",
+                "hold on <em>every</em> run",
+                "It catches",
+            ] {
+                assert!(!html.contains(words), "{words}");
+            }
+        }
+    }
+
+    /// Plain names stay as they are.
+    #[test]
+    fn plain_names_are_not_decoded() {
+        for name in ["f", "i", "run", "main"] {
+            let shown = demangle(name);
+            assert_eq!((shown.display.as_str(), shown.lang), (name, None));
+        }
+        assert_eq!(demangle("_ZN3foo3barEv").lang, Some("c++"));
+    }
+
+    /// The local gets another value inside the region.
+    #[test]
+    fn guards_are_not_stated_for_the_whole_region() {
+        let html = page(
+            "(module (func (export \"f\") (param i32 i32) \
+               local.get 0 local.get 1 i32.lt_s \
+               if local.get 1 local.set 0 end))",
         );
-    }
-}
-
-// ── FEAT-072: the delta view ────────────────────────────────────────────────
-//
-// The dashboard renders ONE snapshot, but the whole value of a stable
-// obligation identity (FEAT-064) is ACROSS TIME. This module compares two
-// analyses by identity rather than by position.
-//
-// WHAT IT DELIBERATELY DOES NOT DO: adjudicate. It reports no `discharged`
-// count and draws no conclusion about whether a fix worked. Matching on a
-// positional ordinal was refuted in review (scry#122) — a deletion paired with
-// a same-kind insertion leaves a group's site set byte-identical, so "the
-// group is unchanged" does NOT imply "identity did not alias".
-//
-// WHAT IT CAN SAY SOUNDLY. `ObligationId.v` proves aliasing via
-// `survivor_inherits_deleted_identity`: a surviving site inherits a DELETED
-// SIBLING's ordinal. That requires a sibling *in the same ordinal domain*.
-// A domain (`group_key`) holding exactly one site in both runs therefore has
-// no sibling to inherit from, and identity there provably cannot have aliased.
-// That is a real, checkable carve-out, and it is the honest headline: not "K
-// adjudicable" but "K provably alias-free, the rest not excluded".
-
-/// FEAT-072: whether an obligation's identity could have aliased between two
-/// runs — the only soundness claim the delta view makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AliasStatus {
-    /// The site's ordinal domain (`group_key`) holds exactly ONE site in both
-    /// runs, so no same-kind SIBLING could have donated its ordinal
-    /// (`ObligationId.v: survivor_inherits_deleted_identity` needs one).
-    ///
-    /// SCOPE — this rules out ORDINAL donation only. It does NOT certify that
-    /// identity held. `group_key` hashes the region PATH, and a path is a
-    /// sibling ordinal at its depth: deleting a whole region renumbers its
-    /// later siblings, so a surviving region can occupy the deleted region's
-    /// path and its sole operator inherits the whole key while both domains
-    /// stay singletons. Demonstrated by
-    /// `feat072_region_shift_is_not_certified_as_identity_held`.
-    ///
-    /// This variant was called `AliasFree` in drafting. The name was wrong:
-    /// it reasoned from the one theorem that was proven rather than from what
-    /// aliasing is, and a proof of one sufficient condition does not enumerate
-    /// them. Renamed before publication.
-    OrdinalStable,
-    /// The domain holds two or more sites in one or both runs, so a deletion
-    /// could have shifted ordinals within it. NOT a claim that aliasing
-    /// happened — a claim that it is not excluded, which is the honest default.
-    NotExcluded,
-}
-
-/// FEAT-072: one site's fate across two analyses, keyed on `site_key` (stable
-/// across a code/class change) rather than on `(func_index, pc)`.
-#[derive(Clone, Debug)]
-pub struct DeltaRow {
-    pub site_key: String,
-    pub group_key: String,
-    /// Advisory codes at this site in each run. A SET, not a scalar: one
-    /// operator can raise several obligations (an `i32.div_s` raises both
-    /// div-by-zero and signed-overflow), and `site_key` excludes the code, so
-    /// they share a site. Modelling it as a set surfaces that multiplicity
-    /// rather than silently picking one.
-    pub codes_before: Vec<String>,
-    pub codes_after: Vec<String>,
-    pub func_index: u32,
-    pub pc_before: Option<u32>,
-    pub pc_after: Option<u32>,
-    pub alias: AliasStatus,
-    /// FEAT-077 (scry#123): TRUE when any advisory at this site, in either
-    /// run, carries a BUILD-LOCAL identity (`Advisory::id_build_local`) — the
-    /// site's keys are unique within one analysis but NOT comparable across
-    /// builds, so its appearance/disappearance here is NOT evidence a site
-    /// came or went: a churned raw name presents exactly the same way.
-    pub build_local: bool,
-    /// FEAT-090 (scry#122 item 2): FALSE when any advisory at this site, in
-    /// EITHER run, has an identity that does NOT survive an edit to its own
-    /// function (`Advisory::ident_survives_own_edit == false` — the unnamed
-    /// body-shape-hash tier). A `false` row present in only one run is NOT
-    /// evidence the site came or went: any edit to the function moves its
-    /// keys and presents exactly the same way.
-    ///
-    /// POLARITY — this is a POSITIVE predicate, so unlike `build_local`
-    /// (negative, accumulated with `|=`) it accumulates CONJUNCTIVELY: one
-    /// non-surviving advisory poisons the row. That is the conservative
-    /// direction — the row claims survival only when EVERY advisory backing
-    /// it does.
-    pub ident_survives_own_edit: bool,
-}
-
-impl DeltaRow {
-    /// Present in both runs.
-    pub fn in_both(&self) -> bool {
-        !self.codes_before.is_empty() && !self.codes_after.is_empty()
-    }
-    /// The set of obligations at this site differs between the runs. NOTE: this
-    /// is an OBSERVATION about the two reports, never a verdict about a fix.
-    pub fn changed(&self) -> bool {
-        self.codes_before != self.codes_after
-    }
-}
-
-/// FEAT-072: the computed delta between two analyses.
-#[derive(Clone, Debug, Default)]
-pub struct Delta {
-    pub rows: Vec<DeltaRow>,
-    pub sha_before: String,
-    pub sha_after: String,
-}
-
-impl Delta {
-    pub fn sites_before(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| !r.codes_before.is_empty())
-            .count()
-    }
-    pub fn sites_after(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| !r.codes_after.is_empty())
-            .count()
-    }
-    pub fn only_before(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| !r.codes_before.is_empty() && r.codes_after.is_empty())
-            .count()
-    }
-    pub fn only_after(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.codes_before.is_empty() && !r.codes_after.is_empty())
-            .count()
-    }
-    pub fn changed(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.in_both() && r.changed())
-            .count()
-    }
-    pub fn unchanged(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.in_both() && !r.changed())
-            .count()
-    }
-    /// Sites present in both runs whose identity provably did not alias.
-    pub fn ordinal_stable(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.in_both() && r.alias == AliasStatus::OrdinalStable)
-            .count()
-    }
-    /// Sites present in both runs where aliasing is not excluded.
-    pub fn not_excluded(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.in_both() && r.alias == AliasStatus::NotExcluded)
-            .count()
-    }
-    /// FEAT-077 (scry#123): sites whose identity is BUILD-LOCAL in at least
-    /// one run — rows on which cross-build comparison is not meaningful.
-    pub fn build_local_sites(&self) -> usize {
-        self.rows.iter().filter(|r| r.build_local).count()
-    }
-    /// FEAT-090 (scry#122 item 2): rows present in EXACTLY ONE run whose
-    /// identity does NOT survive an edit to its own function — rows where the
-    /// appearance/disappearance is NOT evidence the site came or went,
-    /// because an edit to the function moves its keys and presents the same
-    /// way. Named after what the observation LICENSES (nothing), not after
-    /// the mechanism that produced it (DD-022's standing lesson: consumers
-    /// read mechanism names as stability rankings).
-    ///
-    /// On a fully STRIPPED module (standard in release builds) every
-    /// function is on the body-shape-hash tier, so EVERY vanished/new row
-    /// lands here — the correct outcome: it says the delta cannot support
-    /// removal claims at all for that module.
-    pub fn identity_moved_not_evidence(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| !r.in_both() && !r.ident_survives_own_edit)
-            .count()
-    }
-    /// The rows a future adjudicator (REQ-021) could act on soundly TODAY:
-    /// present in both runs, obligation set changed, and provably alias-free.
-    /// Reported as a COUNT OF CANDIDATES, never as discharges.
-    pub fn ordinal_stable_changes(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| r.in_both() && r.changed() && r.alias == AliasStatus::OrdinalStable)
-            .count()
-    }
-}
-
-/// FEAT-072: compare two analyses by stable identity.
-///
-/// Both inputs must come from the same producer version — `site_key` is a hash
-/// over a key tuple whose derivation is not a cross-version contract.
-pub fn compute_delta(before: &AnalysisResult, after: &AnalysisResult) -> Delta {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    // group_key -> the set of distinct sites in that ordinal domain, per run.
-    fn groups(r: &AnalysisResult) -> BTreeMap<&str, BTreeSet<&str>> {
-        let mut m: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for a in r.advisories.iter().filter(|a| !a.site_key.is_empty()) {
-            m.entry(a.group_key.as_str())
-                .or_default()
-                .insert(a.site_key.as_str());
-        }
-        m
-    }
-    // site_key -> (group_key, func_index, pc, sorted distinct codes,
-    //              any advisory here build-local (FEAT-077),
-    //              EVERY advisory here survives its own edit (FEAT-090))
-    #[allow(clippy::type_complexity)]
-    fn sites(r: &AnalysisResult) -> BTreeMap<&str, (&str, u32, u32, BTreeSet<&str>, bool, bool)> {
-        let mut m: BTreeMap<&str, (&str, u32, u32, BTreeSet<&str>, bool, bool)> = BTreeMap::new();
-        for a in r.advisories.iter().filter(|a| !a.site_key.is_empty()) {
-            let e = m.entry(a.site_key.as_str()).or_insert((
-                a.group_key.as_str(),
-                a.func_index,
-                a.pc,
-                BTreeSet::new(),
-                false,
-                true,
-            ));
-            e.3.insert(a.code.as_str());
-            e.4 |= a.id_build_local;
-            // FEAT-090: OPPOSITE polarity to `id_build_local`, deliberately.
-            // `ident_survives_own_edit` is a POSITIVE predicate, so the
-            // conservative accumulator is conjunction: one non-surviving
-            // advisory poisons the site. `|=` here would over-claim survival
-            // for a mixed site.
-            e.5 &= a.ident_survives_own_edit;
-        }
-        m
+        assert!(html.contains("local0 &lt; local1"));
+        assert!(!html.contains("guarding an <code>if</code> region"));
     }
 
-    let (gb, ga) = (groups(before), groups(after));
-    let (sb, sa) = (sites(before), sites(after));
-
-    let mut keys: BTreeSet<&str> = BTreeSet::new();
-    keys.extend(sb.keys().copied());
-    keys.extend(sa.keys().copied());
-
-    let mut rows = Vec::with_capacity(keys.len());
-    for k in keys {
-        let b = sb.get(k);
-        let a = sa.get(k);
-        let group = b.map(|x| x.0).or_else(|| a.map(|x| x.0)).unwrap_or("");
-        // Alias-free ONLY when the ordinal domain is a singleton in BOTH runs:
-        // with no sibling there is nothing for a survivor to inherit from.
-        // A domain absent from one run cannot be certified, so `is_some_and`
-        // (false when absent) is the correct conservative default — a vacuous
-        // `true` here would certify exactly the sites we know least about.
-        let alias = if gb.get(group).is_some_and(|s| s.len() == 1)
-            && ga.get(group).is_some_and(|s| s.len() == 1)
-        {
-            AliasStatus::OrdinalStable
-        } else {
-            AliasStatus::NotExcluded
-        };
-        rows.push(DeltaRow {
-            site_key: k.to_string(),
-            group_key: group.to_string(),
-            codes_before: b
-                .map(|x| x.3.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_default(),
-            codes_after: a
-                .map(|x| x.3.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_default(),
-            func_index: b.map(|x| x.1).or_else(|| a.map(|x| x.1)).unwrap_or(0),
-            pc_before: b.map(|x| x.2),
-            pc_after: a.map(|x| x.2),
-            alias,
-            // FEAT-077: build-local in EITHER run poisons cross-run
-            // comparability of the row, so either flag marks it.
-            build_local: b.map(|x| x.4).unwrap_or(false) || a.map(|x| x.4).unwrap_or(false),
-            // FEAT-090: a non-surviving advisory in EITHER run poisons the
-            // row. An ABSENT run contributes the conjunction's neutral
-            // element (true) — it has no advisories to poison with, and
-            // whether the absence itself is evidence is exactly what the
-            // present run's bit decides.
-            ident_survives_own_edit: b.map(|x| x.5).unwrap_or(true)
-                && a.map(|x| x.5).unwrap_or(true),
-        });
-    }
-
-    Delta {
-        rows,
-        sha_before: before.invariants.module_sha256.clone(),
-        sha_after: after.invariants.module_sha256.clone(),
-    }
-}
-
-/// FEAT-072: render a [`Delta`] as a self-contained page.
-///
-/// HONESTY CONSTRAINT (DD-022, enforced by `delta_page_makes_no_discharge_claim`):
-/// this page contains NO discharge count and no verdict vocabulary. Its
-/// headline is the alias-free fraction, because that is the one figure the
-/// scry#122 refutation did not undermine and because it states exactly how far
-/// a future adjudicator (REQ-021) could be trusted on this pair. When REQ-021
-/// lands, verdicts are ADDED here — the framing above does not have to be
-/// walked back.
-pub fn render_delta_html(d: &Delta, title: &str) -> String {
-    let mut s = String::with_capacity(8 * 1024);
-    let _ = write!(s, "{}", DOCTYPE_AND_HEAD_OPEN);
-    let _ = write!(s, "<title>{} — {}</title>", esc(HERO_TITLE), esc(title));
-    let _ = write!(s, "{}", STYLE);
-    s.push_str("</head><body>");
-    let _ = write!(s, "<h1>{} — {}</h1>", esc(HERO_TITLE), esc(title));
-
-    // What this page is, and — more importantly — what it is not.
-    s.push_str(
-        "<section><h2>What this page claims</h2>\
-         <p>This is a comparison of two analyses <strong>by stable obligation \
-         identity</strong> (FEAT-064), not by <code>(func_index, pc)</code>. \
-         It reports what <em>changed</em>. It does <strong>not</strong> report \
-         that anything was proved.</p>\
-         <p>Adjudication — turning an observed change into a <em>verdict</em> — \
-         is deliberately absent. Matching obligations on a positional ordinal \
-         was refuted in review (<code>scry#122</code>): a deletion paired with a \
-         same-kind insertion leaves an ordinal domain's site set byte-identical, \
-         so an unchanged domain does <em>not</em> imply identity held. An \
-         adjudicator that can wrongly report success is worse than none, \
-         because the cheapest way to satisfy it is to delete the code.</p>\
-         <p>The one claim made here is narrow and its name says so: \
-         <strong>ordinal-stable</strong>. A site whose ordinal domain holds \
-         exactly one member in <em>both</em> runs cannot have had its ordinal \
-         donated by a same-kind sibling, because \
-         <code>ObligationId.v: survivor_inherits_deleted_identity</code> needs \
-         one and a singleton domain has none.</p>\
-         <p><strong>That is not a certificate that identity held.</strong> The \
-         key hashes a region <em>path</em>, and a path is a sibling index at \
-         its depth — so deleting a whole region renumbers its later siblings, \
-         and a surviving region can move into the deleted one's path. Its sole \
-         operator then inherits the entire key while both domains remain \
-         singletons. An obligation removed by deleting its region can therefore \
-         look, from the keys alone, exactly like one that changed state. This \
-         page reports what moved; establishing that a change belongs to a \
-         particular site needs corroboration these keys do not carry \
-         (<code>scry#122</code>, <code>scry#123</code>).</p>\
-         <p>Everything not ordinal-stable is <strong>not excluded</strong> — a \
-         statement about our knowledge, not about the code.</p></section>",
-    );
-
-    let both = d.ordinal_stable() + d.not_excluded();
-    let pct = if both == 0 {
-        0.0
-    } else {
-        100.0 * d.ordinal_stable() as f64 / both as f64
-    };
-    s.push_str("<section><h2>Summary</h2><dl>");
-    let _ = write!(
-        s,
-        "<dt>module before</dt><dd><code>{}</code></dd>\
-         <dt>module after</dt><dd><code>{}</code></dd>\
-         <dt>sites before / after</dt><dd>{} / {}</dd>\
-         <dt class=\"warn\">…with a build-local identity</dt><dd class=\"warn\">{}</dd>\
-         <dt>present in both</dt><dd>{}</dd>\
-         <dt class=\"ok\">…ordinal-stable</dt><dd class=\"ok\">{} ({:.1}%)</dd>\
-         <dt class=\"warn\">…ordinal donation not excluded</dt><dd class=\"warn\">{}</dd>\
-         <dt>only in before (site gone)</dt><dd>{}</dd>\
-         <dt>only in after (site new)</dt><dd>{}</dd>\
-         <dt class=\"warn\">…of the gone/new, id moves on own edit (not evidence)</dt>\
-         <dd class=\"warn\">{}</dd>\
-         <dt>obligation set changed</dt><dd>{}</dd>\
-         <dt>…of those, ordinal-stable</dt><dd>{}</dd>",
-        esc(&d.sha_before),
-        esc(&d.sha_after),
-        d.sites_before(),
-        d.sites_after(),
-        d.build_local_sites(),
-        both,
-        d.ordinal_stable(),
-        pct,
-        d.not_excluded(),
-        d.only_before(),
-        d.only_after(),
-        d.identity_moved_not_evidence(),
-        d.changed(),
-        d.ordinal_stable_changes(),
-    );
-    s.push_str("</dl>");
-    s.push_str(
-        "<p class=\"muted\">The <em>ordinal-stable</em> subtotal is the rows on \
-         which one specific hazard — a same-kind sibling donating its ordinal — \
-         is excluded. It is a filter, not a warrant: a region-path shift can \
-         still move a key between operators, so these are the rows worth \
-         looking at FIRST, not the rows that are settled.</p>",
-    );
-    s.push_str(
-        "<p class=\"muted\">A site \"only in before\" is <strong>not</strong> a \
-         fix: the code that carried the obligation may simply be gone, which \
-         proves nothing.</p>",
-    );
-    // FEAT-077 (scry#123): rows whose identity is build-local are hashed from
-    // a raw disambiguated name that churns across builds — their appearance
-    // or disappearance between two builds is expected noise, not evidence.
-    s.push_str(
-        "<p class=\"muted\">A <strong>build-local</strong> identity (the count \
-         above) is unique within one build only: the function's stripped name \
-         is shared (dependency generics), so the raw name — which carries a \
-         crate-metadata disambiguator and churns across builds — is hashed. \
-         Such a site vanishing or appearing between builds is expected \
-         identity churn, not evidence a site came or went (scry#123).\
-         </p></section>",
-    );
-
-    // Only rows that MOVED. An unchanged row carries no information, and the
-    // whole point of a delta is that it is small.
-    //
-    // The `fate` column exists because "changed" is three different events and
-    // conflating them is how a delta misleads: a site that VANISHED is not a
-    // site that changed class, and neither is a fix. The summary above counts
-    // in-place changes only; this table shows all three and says which is which.
-    s.push_str("<section><h2>Sites that moved</h2>");
-    let moved: Vec<&DeltaRow> = d.rows.iter().filter(|r| r.changed()).collect();
-    let shown: Vec<&&DeltaRow> = moved.iter().take(SECTION_ROW_CAP).collect();
-    if moved.is_empty() {
-        s.push_str(
-            "<p class=\"empty\">No site moved. If the two modules differ, that is \
-             itself worth investigating — see the self-comparison and \
-             known-different controls in the test suite.</p>",
+    /// An imported function can call the export again.
+    #[test]
+    fn recursion_is_not_ruled_out() {
+        let html = page(
+            "(module (import \"m\" \"g\" (func $g)) \
+               (func (export \"f\") call $g))",
         );
-    } else {
-        let _ = write!(
-            s,
-            "<p><strong>{}</strong> site(s) moved — {} gone, {} new, \
-             {} changed in place{}.</p>\
-             <table><tr><th>site</th><th>fn:pc</th><th>fate</th><th>alias</th>\
-             <th>before</th><th>after</th></tr>",
-            moved.len(),
-            d.only_before(),
-            d.only_after(),
-            d.changed(),
-            if moved.len() > shown.len() {
-                format!(" — showing the first {}", shown.len())
-            } else {
-                String::new()
-            },
-        );
-        for r in shown {
-            let (fcls, ftxt) = match (r.codes_before.is_empty(), r.codes_after.is_empty()) {
-                (true, false) => ("info", "new"),
-                (false, true) => ("muted", "gone"),
-                _ => ("warn", "changed"),
-            };
-            let (acls, atxt) = match r.alias {
-                AliasStatus::OrdinalStable => ("ok", "alias-free"),
-                AliasStatus::NotExcluded => ("warn", "not excluded"),
-            };
-            let pcs = match (r.pc_before, r.pc_after) {
-                (Some(b), Some(a)) if b == a => format!("fn{}:{}", r.func_index, b),
-                (Some(b), Some(a)) => format!("fn{}:{}→{}", r.func_index, b, a),
-                (Some(b), None) => format!("fn{}:{}", r.func_index, b),
-                (None, Some(a)) => format!("fn{}:{}", r.func_index, a),
-                (None, None) => "—".to_string(),
-            };
-            let fmt = |v: &Vec<String>| {
-                if v.is_empty() {
-                    "<span class=\"muted\">—</span>".to_string()
-                } else {
-                    v.iter()
-                        .map(|c| format!("<code>{}</code>", esc(c)))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                }
-            };
-            let _ = write!(
-                s,
-                "<tr><td><code>{}</code></td><td><code>{}</code></td>\
-                 <td class=\"{}\">{}</td><td class=\"{}\">{}</td>\
-                 <td>{}</td><td>{}</td></tr>",
-                esc(&r.site_key),
-                esc(&pcs),
-                fcls,
-                ftxt,
-                acls,
-                atxt,
-                fmt(&r.codes_before),
-                fmt(&r.codes_after),
-            );
-        }
-        s.push_str("</table>");
+        assert!(html.contains("<th>recursion seen</th>"));
+        assert!(!html.contains("<dt>recursive functions</dt>"));
     }
-    s.push_str("</section>");
 
-    // FEAT-090 (scry#122 item 2): the gone/new rows whose identity does NOT
-    // survive an edit to its own function get their OWN section, not a column:
-    // "gone" in the table above and "gone, but not evidence" are different
-    // claims, and a consumer reading the delta for removals must meet the
-    // distinction head-on, exactly as the build-local paragraph above does for
-    // cross-build churn.
-    s.push_str("<section><h2>Identity may have moved — not evidence</h2>");
-    let not_evidence: Vec<&DeltaRow> = d
-        .rows
-        .iter()
-        .filter(|r| !r.in_both() && !r.ident_survives_own_edit)
-        .collect();
-    if not_evidence.is_empty() {
-        s.push_str(
-            "<p class=\"empty\">Every site listed as gone or new carries an \
-             identity that survives an edit to its own function — none of the \
-             vanishes/appearances above is dismissible as identity churn on \
-             this axis.</p>",
-        );
-    } else {
-        let _ = write!(
-            s,
-            "<p><strong>{}</strong> of the {} gone/new site(s) carry an \
-             identity that does <strong>not</strong> survive an edit to its \
-             own function (badged <em>id moves on own edit</em> on the \
-             guidance page: the function is unnamed, so its identity is a \
-             hash of its own body). For these rows a missing or new key is \
-             <strong>not evidence the site came or went</strong> — any edit \
-             to the function moves its keys and presents exactly the same \
-             way. The honest reading for them is <em>uncertain</em> \
-             (scry#122).</p>\
-             <p class=\"muted\">On a fully stripped module — standard in \
-             release builds — every function is on that tier, so EVERY \
-             gone/new row lands here and this delta supports no removal \
-             claims at all. That is the correct outcome, stated rather than \
-             discovered.</p>",
-            not_evidence.len(),
-            d.only_before() + d.only_after(),
-        );
-        let shown: Vec<&&DeltaRow> = not_evidence.iter().take(SECTION_ROW_CAP).collect();
-        if not_evidence.len() > shown.len() {
-            let _ = write!(
-                s,
-                "<p class=\"muted\">Showing the first {}.</p>",
-                shown.len()
-            );
-        }
-        s.push_str("<table><tr><th>site</th><th>fn:pc</th><th>fate</th></tr>");
-        for r in shown {
-            let ftxt = if r.codes_after.is_empty() {
-                "gone — not evidence"
-            } else {
-                "new — not evidence"
-            };
-            let pcs = match (r.pc_before, r.pc_after) {
-                (Some(b), _) => format!("fn{}:{}", r.func_index, b),
-                (_, Some(a)) => format!("fn{}:{}", r.func_index, a),
-                (None, None) => "—".to_string(),
-            };
-            let _ = write!(
-                s,
-                "<tr><td><code>{}</code></td><td><code>{}</code></td>\
-                 <td class=\"warn\">{}</td></tr>",
-                esc(&r.site_key),
-                esc(&pcs),
-                ftxt,
-            );
-        }
-        s.push_str("</table>");
+    /// The Rocq files describe the algorithms by hand; nothing there reads the
+    /// Rust code.
+    #[test]
+    fn proofs_are_not_said_to_cover_the_code() {
+        let r = analyze_wat("(module (func (export \"f\")))");
+        let words = "not about the Rust code";
+        assert!(render_html(&r, "t").contains(words));
+        assert!(render_guidance_json(&r).contains(words));
     }
-    s.push_str("</section>");
 
-    s.push_str(
-        "<footer>Rendered by scry-viz · a comparison of two analyses by stable \
-        identity. No verdict is asserted; see scry#122. MIT OR Apache-2.0.</footer>",
-    );
-    s.push_str("</body></html>");
-    s
-}
-
-/// FEAT-072: the delta as a machine-consumable summary — what the FEAT-073
-/// harness aggregates across a run of commits.
-///
-/// FEAT-090 (schema v5) adds `identity_moved_not_evidence`: of the
-/// `only_before`/`only_after` rows, how many carry an identity that does not
-/// survive an edit to its own function — rows whose vanish/appear is NOT
-/// evidence the site came or went. When it equals `only_before + only_after`
-/// the delta supports NO removal claims at all (the whole-population case on a
-/// stripped module).
-pub fn render_delta_json(d: &Delta) -> String {
-    let mut s = String::with_capacity(1024);
-    let _ = write!(
-        s,
-        "{{\"guidance_schema\":{},\"kind\":\"delta\",\
-         \"adjudicated\":false,\"adjudication_issue\":\"scry#122\",\
-         \"module_sha256_before\":\"{}\",\"module_sha256_after\":\"{}\",\
-         \"sites_before\":{},\"sites_after\":{},\
-         \"build_local_sites\":{},\
-         \"identity_moved_not_evidence\":{},\
-         \"ordinal_stable\":{},\"not_excluded\":{},\
-         \"only_before\":{},\"only_after\":{},\
-         \"changed\":{},\"unchanged\":{},\"ordinal_stable_changes\":{}}}",
-        GUIDANCE_SCHEMA_VERSION,
-        json_esc(&d.sha_before),
-        json_esc(&d.sha_after),
-        d.sites_before(),
-        d.sites_after(),
-        d.build_local_sites(),
-        d.identity_moved_not_evidence(),
-        d.ordinal_stable(),
-        d.not_excluded(),
-        d.only_before(),
-        d.only_after(),
-        d.changed(),
-        d.unchanged(),
-        d.ordinal_stable_changes(),
-    );
-    s
-}
-
-/// FEAT-065 (REQ-021): serialize an adjudicated [`VerifyReport`] as the VERIFY
-/// feed — the machine verdict distribution `scry-viz delta` writes beside the
-/// (non-adjudicated) delta feed, and the surface the FEAT-073 self-history
-/// harness aggregates.
-///
-/// Unlike the delta feed this one IS adjudicated (`"adjudicated":true`): the
-/// counts are `verify_against` verdicts, conservative by construction. Every
-/// verdict class is listed EXPLICITLY even when zero — a silent class is how a
-/// distribution shift hides (FEAT-065 AC: a newly-silent class must be
-/// explained, which requires it to be visible).
-pub fn render_verify_json(rep: &VerifyReport) -> String {
-    let mut s = String::with_capacity(512);
-    let _ = write!(
-        s,
-        "{{\"guidance_schema\":{},\"kind\":\"verify\",\"adjudicated\":true,\
-         \"adjudicator\":\"FEAT-065 verify_against (REQ-021): conservative adjudication; \
-         discharged is a certainty claim and is unreachable on stripped modules \
-         (FEAT-087), uncertain is the honest degradation\",\
-         \"gate_pass\":{},\"exit_code\":{},\"total\":{},\"introduced\":{},\
-         \"verdicts\":{{",
-        GUIDANCE_SCHEMA_VERSION,
-        rep.gate_pass(),
-        rep.exit_code(),
-        rep.verdicts.len(),
-        rep.verdicts.iter().filter(|v| v.introduced).count(),
-    );
-    const ALL: [VerifyVerdict; 7] = [
-        VerifyVerdict::Discharged,
-        VerifyVerdict::StillOpenUntouched,
-        VerifyVerdict::StillOpenAfterEdit,
-        VerifyVerdict::Regressed,
-        VerifyVerdict::Moved,
-        VerifyVerdict::RemovedWithCode,
-        VerifyVerdict::Uncertain,
-    ];
-    for (i, v) in ALL.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
+    /// A valid module (checked with `wasm-tools validate`). scry reads it only if
+    /// another package of the same build switches SIMD on in wasmparser.
+    #[test]
+    fn valid_modules_are_not_called_invalid() {
+        let bytes = wat::parse_str(
+            "(module (func (export \"f\") (result i32) \
+               v128.const i32x4 1 2 3 4 i32x4.extract_lane 2))",
+        );
+        if let Err(e) = analyze(bytes.unwrap(), AnalysisConfig::default()) {
+            assert!(!format!("{e:?}").starts_with("InvalidModule"), "{e:?}");
         }
-        let _ = write!(s, "\"{}\":{}", v.as_str(), rep.count(*v));
     }
-    s.push_str("}}");
-    s
+
+    /// `memory.fill` traps past the end too, and gets no verdict.
+    #[test]
+    fn verdicts_are_not_claimed_for_every_access() {
+        let r = analyze_wat(
+            "(module (memory 1) (func (export \"f\") \
+               i32.const 65535 i32.const 0 i32.const 9 memory.fill))",
+        );
+        assert!(r.trap_checks.is_empty());
+        assert!(!render_index("s", &[]).contains("every"));
+    }
+
+    /// The region leaves a value on the stack and scry does not report it.
+    #[test]
+    fn unreported_stack_is_not_called_empty() {
+        let html = page(
+            "(module (func (export \"f\") (param i32) (result i32) \
+               local.get 0 if (result i32) i32.const 1 else i32.const 2 end))",
+        );
+        assert!(!html.contains(">(empty)<"));
+    }
+
+    /// scry goes on after a region that it skips.
+    #[test]
+    fn a_gap_is_not_the_end_of_the_function() {
+        let html = page(
+            "(module (func (export \"f\") (param i32) (result i32) \
+               local.get 0 if nop end i32.const 9 i32.const 3 i32.div_u))",
+        );
+        assert!(html.contains("PROVEN-SAFE"));
+        assert!(!html.contains("gave up"));
+    }
+
+    /// An empty list of gaps says that none was recorded.
+    #[test]
+    fn no_gaps_is_no_statement_about_the_functions() {
+        let html = page("(module (func (export \"f\")))");
+        assert!(!html.contains("every analyzed function"));
+    }
 }

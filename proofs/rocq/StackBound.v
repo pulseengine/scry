@@ -1,12 +1,15 @@
 (** * FEAT-021 slice-1 — Soundness of the worst-case shadow-stack bound (Rocq).
 
+    The analyzer no longer reports this bound: the proof covers the model below,
+    and the code that computed the frames could report too small a size.
+
     v1.10 computes a worst-case shadow-stack bound for a Wasm component (the
     AbsInt StackAnalyzer analogue, DD-016): per-function frame sizes recognised
     from the `__stack_pointer` prologue, then `sb(f) = frame(f) + max over
     callees sb(callee)` folded callees-first over the call graph (a longest
     weighted path), with recursion SCCs reported Unbounded and unrecognised
-    frames Unknown. See `compute_stack_usage` in
-    `crates/scry-analyze-core/src/lib.rs`.
+    frames Unknown. scry 4.0.0 removed that code and reports no stack sizes;
+    this file stays as a model only.
 
     This file mechanizes the soundness obligation per the design critique's
     guardrail: the reported bound OVER-APPROXIMATES the true PEAK shadow-stack

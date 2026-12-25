@@ -49,7 +49,7 @@ hand	hand-mirror	proofs/rocq/Reachable.v	Reachable	reachable_from_exports BFS ov
 hand	hand-mirror	proofs/rocq/Region.v	Region	region and offset abstraction of crates/wasm-lattice/src/lib.rs
 hand	hand-mirror	proofs/rocq/Segment.v	Segment	linear-memory segmentation of scry-sai-segment (FEAT-058)
 hand	hand-mirror	proofs/rocq/Soundness.v	Soundness	interval representation and transfers of crates/wasm-lattice/src/lib.rs
-hand	hand-mirror	proofs/rocq/StackBound.v	StackBound	stack bound in crates/scry-analyze-core/src/lib.rs
+hand	hand-mirror	proofs/rocq/StackBound.v	StackBound	stack bound of scry 1.10 to 3.4.0; that code was removed in 4.0.0
 hand	hand-mirror	proofs/rocq/WrapAdd.v	WrapAdd	i32_add widen-to-top decision of crates/scry-interval/src/lib.rs
 hand	hand-mirror	proofs/rocq/WriteSetHavoc.v	WriteSetHavoc	run_function_body write-set havoc in crates/scry-analyze-core/src/lib.rs
 

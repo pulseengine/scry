@@ -1,6 +1,6 @@
 [package]
 name = "scry-sai-handle"
-description = "Pure affine handle-state lattice for scry (FEAT-049, MF-007; Component-Model own/borrow resource states — detects use-after-drop / double-drop / leaks)."
+description = "Pure affine handle-state lattice for scry (FEAT-049, MF-007; Component-Model own/borrow resource states — possible use after drop and double drop)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -92,9 +92,10 @@ SCRY_COMPONENT_PATH=/some/where/else/scry.wasm \
     cargo test --package scry-host-tests
 ```
 
-If `bazel-bin/scry.wasm` is missing the tests **skip with a notice**
-(stderr) instead of failing — `#[ignore]` would skip even when we
-wanted to run, which defeats CI's whole point. CI's `Test` job runs
+If `bazel-bin/scry.wasm` is missing, `feat013_live_analyze_gate` always fails.
+The other tests that need it fail in CI and are skipped with a notice elsewhere;
+for them `SCRY_REQUIRE_COMPONENT=1` means fail and
+`SCRY_ALLOW_MISSING_COMPONENT=1` means skip. CI's `Test` job runs
 `bazel build //:scry` first so the component is always present by
 the time `cargo test` is invoked.
 
@@ -117,37 +118,3 @@ extends to expose the abstract operand stack, the oracle here
 extends to also cross-check function return values against the final
 top-of-stack interval — no rewriting of the existing soundness
 assertion path required.
-
-## Known limitation: composed component vs wasmtime 45
-
-`rules_wasm_component`'s `wac_compose` rule passes the
-`--import-dependencies` flag to `wac`, which encodes each dependent
-package (`pulseengine:wasm-lattice` and `pulseengine:scry`) as a
-root-level **component** import on the composed component rather
-than inlining the package definition. wasmtime 45 rejects root-
-level component imports with "root-level component imports are not
-supported" (see `wasmtime/crates/environ/src/component/translate/
-inline.rs` near line 1889). `bazel-bin/scry.wasm` is therefore
-structurally valid (`wasm-tools validate` accepts it; the Bazel-
-build CI job is green) but cannot be loaded by `Component::from_file`
-in the wasmtime embedding API.
-
-The harness detects that specific error chain and falls back to a
-structural skip with a `::notice::` line: CI stays green, the test
-reports the skip reason, and the concrete-side oracle that runs the
-WAT fixtures as core Wasm modules still runs each fixture against
-its expected spec. The abstract-side analyzer call is fully wired
-and will start producing real soundness assertions as soon as any
-of the following lands:
-
-1. wasmtime adds support for root-level component imports;
-2. `rules_wasm_component`'s `wac_compose` stops passing
-   `--import-dependencies` (so wac inlines the dependent packages as
-   definitions);
-3. the scry repo adds a host-side re-compose step that runs
-   `wac compose` (without `--import-dependencies`) on the
-   intermediate component artifacts before `cargo test`.
-
-No change to this crate is needed for that uplift — the existing
-`run_analyzer` path already handles the full happy-path lookup,
-WASI plumbing, and `Val`-based result decode.

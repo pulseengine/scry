@@ -59,3 +59,29 @@ fn a_genuine_usage_error_still_exits_two() {
     assert_eq!(code, 2, "no input must still be a usage error");
     assert!(!stderr.trim().is_empty());
 }
+
+/// `delta` compared two builds up to v3.4.0. A script that still calls it gets
+/// an error and the reason, and no file that looks like a result.
+#[test]
+fn delta_says_that_it_was_removed() {
+    let dir = std::env::temp_dir().join(format!("scry-viz-delta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(path("a.wat"), "(module)").unwrap();
+    let (code, stdout, stderr) = run(&[
+        "delta",
+        &path("a.wat"),
+        &path("a.wat"),
+        "-o",
+        &path("d.html"),
+    ]);
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("removed in 4.0.0"), "{stderr}");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no output file"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

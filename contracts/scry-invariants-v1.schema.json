@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pulseengine.eu/scry-invariants/v1",
   "title": "scry analysis-result (invariant contract v1)",
-  "description": "Stable, versioned JSON form of scry's `analysis-result` (crates/scry-analyzer/wit/scry.wit). Published for downstream optimizers (loom) and verifiers (witness) so they can consume scry invariants without coupling to scry's WIT bindings. FEAT-008. This schema is the serialized form of the existing InvariantBundle / CallGraph / FunctionSummaries types; it introduces no new types.",
+  "description": "Stable, versioned JSON form of scry's `analysis-result` (crates/scry-analyzer/wit/scry.wit). Published for downstream optimizers (loom) and verifiers (witness) so they can consume scry invariants without coupling to scry's WIT bindings. FEAT-008. It does not carry every field of `analysis-result`.",
   "type": "object",
   "required": [
     "invariants",
@@ -107,7 +107,7 @@
           "$ref": "#/$defs/u32"
         },
         "pc": {
-          "description": "Program counter (byte offset within the function body).",
+          "description": "Index of the operator within the function body, counted from 0.",
           "$ref": "#/$defs/u32"
         },
         "locals": {
@@ -300,7 +300,7 @@
         },
         "resolved-targets": {
           "type": "array",
-          "description": "Resolved target function indices. A singleton sound set permits devirtualization. Empty means provably unreachable.",
+          "description": "Resolved target function indices. A singleton sound set permits devirtualization. With soundness `sound`, empty means that no function is called here: the code does not run, or the call traps.",
           "items": {
             "$ref": "#/$defs/u32"
           }
@@ -326,17 +326,17 @@
     },
     "fusion-premises": {
       "type": "object",
-      "description": "WIT record `fusion-premises` (FEAT-032 / scry#63): facts meld asserts by construction after fusion, usable as sound analysis assumptions.",
+      "description": "WIT record `fusion-premises` (FEAT-032 / scry#63): what the section's producer (meld) claims about the module. scry checks only that a module claimed to have bounded memory has no `memory.grow`.",
       "required": ["bounded-memory", "closed-world"],
       "additionalProperties": false,
       "properties": {
         "bounded-memory": {
           "type": "boolean",
-          "description": "No `memory.grow` in the fused core → fixed linear memory."
+          "description": "The producer claims that the module has no `memory.grow`. Another module or the host can still enlarge a memory that is imported or exported."
         },
         "closed-world": {
           "type": "boolean",
-          "description": "In `component-provenance`: meld says it internalised all cross-component imports. In `verified-premises`: scry saw no imported function. Neither rules out that the host changes an imported or exported memory, table or global."
+          "description": "The producer claims that it resolved all imports between the fused components. Whatever the module still imports or exports can be changed from outside."
         }
       }
     },
@@ -371,7 +371,7 @@
     },
     "component-provenance": {
       "type": "object",
-      "description": "WIT record `component-provenance` (FEAT-002 / FEAT-032): the decoded `SCPV` v3 section meld emitted for a fused module — fusion premises, module-binding hash, and function-origin map.",
+      "description": "WIT record `component-provenance` (FEAT-002 / FEAT-032): the decoded `SCPV` v3 section meld emitted for a fused module — fusion premises, hash of the fused module, and function-origin map. All of it is the section's claim. scry checks only that a module claimed to have bounded memory has no `memory.grow`.",
       "required": [
         "premises",
         "fused-module-sha256",
@@ -380,7 +380,7 @@
       "additionalProperties": false,
       "properties": {
         "premises": {
-          "description": "Fusion premises meld asserts by construction (v3 header).",
+          "description": "Fusion premises as meld claims them (v3 header).",
           "$ref": "#/$defs/fusion-premises"
         },
         "fused-module-sha256": {
@@ -475,7 +475,6 @@
       "required": [
         "func-index",
         "pc",
-        "kind",
         "source-label",
         "sink-label",
         "message"

@@ -1,5 +1,6 @@
-# Publishes the scry pure-library crates to crates.io on every `v*` tag push,
-# in parallel with release.yml (signed wasm component + SBOMs + MC/DC evidence).
+# Publishes the scry pure-library crates to crates.io. release.yml calls this
+# after its release job has succeeded (FEAT-115). A tag push alone does not start
+# it. The manual dispatch is for finishing a release whose publishing failed.
 #
 # Publishes the reusable libraries — scry-sai-interval, scry-sai-taint,
 # scry-sai-octagon, scry-sai-bits, scry-sai-provenance, scry-sai-core — plus the
@@ -18,17 +19,32 @@
 name: Publish to crates.io
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-${{ inputs.dry-run && github.ref || inputs.tag }}
   cancel-in-progress: false
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to publish"
+        required: false
+        type: string
+      commit:
+        description: "Commit the release job built; the tag must point to it"
+        required: false
+        type: string
+      dry-run:
+        description: "Upload nothing: prepare every crate from the checked-out commit"
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      CRATES_IO_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag whose workspace state should be (re)published (e.g. v1.10.0)"
+        description: "Existing tag of a published release whose crates are missing (e.g. v4.0.0)"
         required: true
         type: string
 
@@ -43,27 +59,46 @@ jobs:
     name: Publish workspace libraries
     if: github.repository == 'pulseengine/scry'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30   # usually 1; the retry loop alone can wait 7
     permissions:
       contents: read
     steps:
+      # refs/tags/, so that a branch with the same name is never taken.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.dry-run && github.sha || format('refs/tags/{0}', inputs.tag) }}
 
+      # No build cache in this job: what it uploads can't be taken back.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: publish-crates-io
+      - name: The release is published and built from this commit
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          BUILT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          bash tools/ci/release-state.sh published "$INPUT_TAG"
+          HERE=$(git rev-parse HEAD)
+          # Only a manual start has no commit to compare with.
+          if [ -z "$BUILT" ] && [ "$GITHUB_WORKFLOW" != "Publish to crates.io" ]; then
+            echo "::error::the calling workflow gave no commit"; exit 1
+          fi
+          if [ -n "$BUILT" ] && [ "$BUILT" != "$HERE" ]; then
+            echo "::error::$INPUT_TAG is at $HERE, but the release was built from $BUILT"; exit 1
+          fi
+          echo "::notice::publishing $INPUT_TAG at $HERE"
 
       - name: Verify tag matches workspace version
+        if: ${{ !inputs.dry-run }}
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          VERSION="$INPUT_TAG"
           EXPECTED="${VERSION#v}"
           ACTUAL=$(
             awk '
@@ -86,18 +121,15 @@ jobs:
       - name: Build publish helper
         run: rustc --edition 2024 scripts/publish.rs -o publish
 
-      # NOTE: there is intentionally NO pre-flight `./publish verify` step in CI.
-      # Both `cargo publish --dry-run` AND `cargo package` resolve the path-dep
-      # version requirements against the crates.io index when preparing the
-      # upload, so the dependent (scry-sai-core) fails with "failed to
-      # select a version for scry-sai-interval = ^1.9.x" on the FIRST publish of any
-      # new version (the deps aren't on the registry yet). Compile errors are
-      # already caught by the CI test/build job (path deps, no chicken-and-egg);
-      # `./publish publish` validates each crate's metadata as cargo's own
-      # pre-upload check, with the 10-attempt / 40s retry loop that rides out
-      # registry index propagation between deps. `./publish verify` remains
-      # available for local pre-flight on the leaf crates.
+      # All crates in one cargo call: it finds the new versions of the others
+      # locally. One call per crate fails on a new version, because crates.io
+      # does not have the others yet.
+      - name: Dry run (nothing is uploaded)
+        if: ${{ inputs.dry-run }}
+        run: ./publish dry-run
+
       - name: Publish workspace libraries to crates.io
+        if: ${{ !inputs.dry-run }}
         run: ./publish publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}

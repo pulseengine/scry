@@ -1,7 +1,7 @@
 # scry-sai-core
 
 The pure, bindgen-free **analyzer core** of
-[scry](https://github.com/pulseengine/scry) — a sound static analyzer for
+[scry](https://github.com/pulseengine/scry) — a static analyzer for
 WebAssembly. The reusable engine behind the `scry-sai-*` (Sound Abstract
 Interpretation) family.
 
@@ -10,9 +10,9 @@ decisions over the Wasm Core Model: the `wasmparser` parse, the structured-CFG
 interval + region-memory fixpoint (with loop widening/narrowing and the octagon
 relational product), the call graph (direct + over-approximated `call_indirect`)
 with Tarjan-SCC condensation and bottom-up summaries, the taint
-(noninterference) walk, and the FEAT-021 worst-case shadow-stack bound. Results
-are plain Rust types (`AnalysisResult`: invariants, call graph, summaries,
-taint findings, stack usage).
+(noninterference) walk. Stack sizes are always reported as unknown in this
+version. Results are plain Rust types (`AnalysisResult`: invariants, call graph,
+summaries, taint findings, stack usage).
 
 This is the exact code the shipped `scry.wasm` component runs (it is a thin
 canonical-ABI wrapper around this crate) and that `witness` instruments for
@@ -27,7 +27,7 @@ no component, no `wasmtime`.
 
 ```toml
 [dependencies]
-scry-sai-core = "1"
+scry-sai-core = "4"
 ```
 
 ```rust
@@ -38,12 +38,13 @@ use scry_analyze_core::{analyze, AnalysisConfig};
 let r = analyze(wasm, AnalysisConfig::default())?;
 
 for e in &r.call_graph {
-    // e.indirect, e.resolved_targets: Vec<u32> (a sound over-approximation
-    // for call_indirect), e.soundness — e.g. fold edges into a longest-path.
+    // e.resolved_targets: Vec<u32> lists every possible target only if
+    // e.soundness is Sound; with UnsoundFallback it can be incomplete. Sound is
+    // about the wasm module: a compiler that puts the tables into memory the
+    // module can write breaks it.
 }
 let has_cycle = r.function_summaries.iter().any(|s| s.recursive); // honest-fail gate
-let reachable = &r.reachable_from_exports; // sound superset; prune anything absent
-let stack = r.stack_usage.max_stack_bytes;  // Bytes(n) | Unbounded | Unknown
+let reachable = &r.reachable_from_exports; // meant to be a superset of what can run
 
 for p in &r.invariants.points {
     // Per (func, pc): p.locals (per-local invariants) AND p.operand_stack —

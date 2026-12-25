@@ -349,7 +349,7 @@ fn run_analyzer(component_bytes_path: &Path, module_bytes: &[u8]) -> Result<Inva
 /// Invoke the composed component's `analyze` and return the raw
 /// `result<analysis-result, analyze-error>` `Val` for the caller to decode
 /// (the invariant bundle via [`parse_analysis_result`], or the FEAT-021
-/// shadow-stack bound via [`analyze_stack_usage`]).
+/// stack usage via [`analyze_stack_usage`]).
 fn invoke_analyze(component_bytes_path: &Path, module_bytes: &[u8]) -> Result<Val> {
     let engine = component_engine()?;
     let component = Component::from_file(&engine, component_bytes_path)
@@ -488,32 +488,12 @@ fn invoke_analyze(component_bytes_path: &Path, module_bytes: &[u8]) -> Result<Va
     Ok(ret)
 }
 
-/// FEAT-021: decode `analysis-result.stack-usage.max-stack-bytes` from the raw
-/// analyze result `Val` into a small view. Mirrors `parse_analysis_result`'s
-/// navigation, then reads the `stack-bound` variant.
-#[derive(Debug, PartialEq, Eq)]
-enum StackBoundView {
-    Bytes(u64),
-    Unbounded,
-    Unknown,
-}
-
-fn parse_stack_bound(v: Val) -> Result<StackBoundView> {
-    match v {
-        Val::Variant(case, payload) => match (case.as_str(), payload) {
-            ("bytes", Some(p)) => match *p {
-                Val::U64(n) => Ok(StackBoundView::Bytes(n)),
-                other => bail!("stack-bound bytes payload not u64: {other:?}"),
-            },
-            ("unbounded", _) => Ok(StackBoundView::Unbounded),
-            ("unknown", _) => Ok(StackBoundView::Unknown),
-            (other, _) => bail!("unexpected stack-bound case: {other}"),
-        },
-        other => bail!("stack-bound was not a variant: {other:?}"),
-    }
-}
-
-fn analyze_stack_usage(component_bytes_path: &Path, module_bytes: &[u8]) -> Result<StackBoundView> {
+/// FEAT-021: `stack-usage` as the component returns it: the module's figure,
+/// every function's figures, and the reason.
+fn analyze_stack_usage(
+    component_bytes_path: &Path,
+    module_bytes: &[u8],
+) -> Result<(Val, Vec<Val>, String)> {
     let ret = invoke_analyze(component_bytes_path, module_bytes)?;
     let inner = match ret {
         Val::Result(Ok(Some(payload))) => *payload,
@@ -530,9 +510,20 @@ fn analyze_stack_usage(component_bytes_path: &Path, module_bytes: &[u8]) -> Resu
         )
     })?;
     let su_fields = expect_record(su, "stack-usage")?;
-    let max = pop_field(&su_fields, "max-stack-bytes")
-        .ok_or_else(|| anyhow!("stack-usage missing `max-stack-bytes`"))?;
-    parse_stack_bound(max)
+    let field =
+        |name: &str| pop_field(&su_fields, name).ok_or_else(|| anyhow!("stack-usage: no `{name}`"));
+    let (Val::List(functions), Val::String(reason)) = (field("functions")?, field("reason")?)
+    else {
+        bail!("stack-usage has fields of another type");
+    };
+    let mut figures = Vec::new();
+    for f in functions {
+        let f = expect_record(f, "function-stack")?;
+        for name in ["frame", "max-stack"] {
+            figures.push(pop_field(&f, name).ok_or_else(|| anyhow!("no `{name}`"))?);
+        }
+    }
+    Ok((field("max-stack-bytes")?, figures, reason))
 }
 
 /// Decode the top-level `result<analysis-result, analyze-error>`
@@ -719,50 +710,6 @@ fn run_concrete_i32(wat_bytes: &[u8], func_name: &str, args: &[i32]) -> Result<i
         wasmtime::Val::I32(n) => Ok(n),
         ref other => bail!("`{func_name}` returned non-i32: {other:?}"),
     }
-}
-
-/// FEAT-021 slice-2b: run a SELF-MEASURING fixture as a core module and return
-/// its true peak shadow-stack usage in bytes. The fixture exports the
-/// `__stack_pointer` global as `sp` and a running-minimum global as `min_sp`
-/// (each function records `min(min_sp, sp)` after lowering SP). Peak =
-/// `sp_init - min_sp` after invoking `entry`. This is the concrete side of the
-/// live kill-criterion: the analyzer's reported bound must be `>=` this.
-fn run_concrete_peak_stack(wat_bytes: &[u8], entry: &str) -> Result<u64> {
-    let engine = core_engine()?;
-    let module = Module::new(&engine, wat_bytes)
-        .anyhow()
-        .context("compile self-measuring core module")?;
-    let mut store: Store<()> = Store::new(&engine, ());
-    let instance = wasmtime::Instance::new(&mut store, &module, &[])
-        .anyhow()
-        .context("instantiate self-measuring core module")?;
-
-    let read_i32_global =
-        |store: &mut Store<()>, inst: &wasmtime::Instance, name: &str| -> Result<i64> {
-            let g = inst
-                .get_global(&mut *store, name)
-                .ok_or_else(|| anyhow!("module does not export global `{name}`"))?;
-            match g.get(&mut *store) {
-                wasmtime::Val::I32(n) => Ok(n as i64),
-                other => bail!("global `{name}` not i32: {other:?}"),
-            }
-        };
-
-    let sp_init = read_i32_global(&mut store, &instance, "sp")?;
-    let func = instance
-        .get_func(&mut store, entry)
-        .ok_or_else(|| anyhow!("self-measuring module does not export `{entry}`"))?;
-    let mut results = [wasmtime::Val::I32(0)];
-    func.call(&mut store, &[], &mut results)
-        .anyhow()
-        .with_context(|| format!("call `{entry}` on self-measuring module"))?;
-    let min_sp = read_i32_global(&mut store, &instance, "min_sp")?;
-
-    let peak = sp_init - min_sp;
-    if peak < 0 {
-        bail!("measured peak negative (sp_init={sp_init}, min_sp={min_sp})");
-    }
-    Ok(peak as u64)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1189,105 +1136,28 @@ fn feat013_live_analyze_gate() {
     );
 }
 
-// ── FEAT-021 slice-2a: the shadow-stack bound through the composed component ──
-
-/// fixture-12: a 3-deep call chain (frames 16/32/8). The COMPOSED component's
-/// `analysis-result.stack-usage.max-stack-bytes` must equal the worst-case
-/// path sum, 56 bytes — proving the bound flows end-to-end through the shipped
-/// artifact, not just the native analyzer crate.
+/// No stack size is reported through the component either, and the reason is.
 #[test]
-fn fixture_12_stack_bound_via_component() -> Result<()> {
+fn stack_sizes_are_unknown_via_component() -> Result<()> {
     let comp_path = component_path();
     if component_missing_skip(&comp_path) {
         return Ok(());
     }
-    let wat_path = fixtures_dir().join("fixture-12-stack-chain.wat");
-    let module_bytes = wat::parse_file(&wat_path)
-        .with_context(|| format!("assemble fixture {}", wat_path.display()))?;
-    let bound = analyze_stack_usage(&comp_path, &module_bytes)
-        .context("[fixture-12] decode stack-usage from composed component")?;
-    assert_eq!(
-        bound,
-        StackBoundView::Bytes(56),
-        "[fixture-12] worst-case shadow-stack via the component must be 56 bytes"
-    );
-    eprintln!("scry-host-tests: fixture-12 max-stack-bytes via component = bytes(56)");
-    Ok(())
-}
-
-/// fixture-13: self-recursion → the component must report `unbounded`.
-#[test]
-fn fixture_13_stack_recursion_via_component() -> Result<()> {
-    let comp_path = component_path();
-    if component_missing_skip(&comp_path) {
-        return Ok(());
+    for name in [
+        "fixture-12-stack-chain",
+        "fixture-13-stack-recursion",
+        "fixture-14-stack-dynamic",
+        "fixture-15-stack-alloca",
+        "fixture-16-stack-measured",
+    ] {
+        let module = wat::parse_file(fixtures_dir().join(format!("{name}.wat")))?;
+        let (module_figure, figures, reason) = analyze_stack_usage(&comp_path, &module)?;
+        let unknown = Val::Variant("unknown".into(), None);
+        assert_eq!(module_figure, unknown, "{name}");
+        assert!(!figures.is_empty(), "{name}");
+        assert!(figures.iter().all(|f| *f == unknown), "{name}: {figures:?}");
+        assert!(reason.contains("no stack sizes"), "{name}: {reason}");
     }
-    let wat_path = fixtures_dir().join("fixture-13-stack-recursion.wat");
-    let module_bytes = wat::parse_file(&wat_path)
-        .with_context(|| format!("assemble fixture {}", wat_path.display()))?;
-    let bound = analyze_stack_usage(&comp_path, &module_bytes)
-        .context("[fixture-13] decode stack-usage")?;
-    assert_eq!(
-        bound,
-        StackBoundView::Unbounded,
-        "[fixture-13] recursion → unbounded"
-    );
-    Ok(())
-}
-
-/// fixture-14: dynamic frame → the component must report `unknown`.
-#[test]
-fn fixture_14_stack_dynamic_via_component() -> Result<()> {
-    let comp_path = component_path();
-    if component_missing_skip(&comp_path) {
-        return Ok(());
-    }
-    let wat_path = fixtures_dir().join("fixture-14-stack-dynamic.wat");
-    let module_bytes = wat::parse_file(&wat_path)
-        .with_context(|| format!("assemble fixture {}", wat_path.display()))?;
-    let bound = analyze_stack_usage(&comp_path, &module_bytes)
-        .context("[fixture-14] decode stack-usage")?;
-    assert_eq!(
-        bound,
-        StackBoundView::Unknown,
-        "[fixture-14] dynamic frame → unknown"
-    );
-    Ok(())
-}
-
-/// fixture-16: the LIVE kill-criterion (FEAT-021 slice-2b). Cross-check the
-/// analyzer's reported `max-stack-bytes` (decoded from the composed component)
-/// against the TRUE peak measured by running the self-measuring fixture in
-/// core wasmtime. Soundness requires reported >= measured (here 48 >= 48).
-#[test]
-fn fixture_16_runtime_peak_within_bound() -> Result<()> {
-    let comp_path = component_path();
-    if component_missing_skip(&comp_path) {
-        return Ok(());
-    }
-    let wat_path = fixtures_dir().join("fixture-16-stack-measured.wat");
-    let module_bytes = wat::parse_file(&wat_path)
-        .with_context(|| format!("assemble fixture {}", wat_path.display()))?;
-
-    // Abstract side: the bound the analyzer reports through the component.
-    let bound = analyze_stack_usage(&comp_path, &module_bytes)
-        .context("[fixture-16] decode stack-usage from composed component")?;
-
-    // Concrete side: the true peak from a real wasmtime run.
-    let peak = run_concrete_peak_stack(&module_bytes, "run")
-        .context("[fixture-16] measure runtime shadow-stack peak")?;
-
-    // The kill-criterion: a sound bound is never less than the real peak.
-    match bound {
-        StackBoundView::Bytes(b) => assert!(
-            b >= peak,
-            "[fixture-16] UNSOUND: reported max-stack-bytes {b} < measured peak {peak}"
-        ),
-        other => panic!("[fixture-16] expected a finite byte bound, got {other:?}"),
-    }
-    eprintln!(
-        "scry-host-tests: fixture-16 reported bound {bound:?} >= measured peak {peak} bytes (sound)"
-    );
     Ok(())
 }
 
@@ -1495,4 +1365,103 @@ fn feat211_fatal_path_is_wired() {
         String::from_utf8_lossy(&green.stdout),
         String::from_utf8_lossy(&green.stderr),
     );
+}
+
+/// A field of the component's `analysis-result`.
+fn result_field(ret: Val, name: &str) -> Result<Vec<Val>> {
+    let Val::Result(Ok(Some(payload))) = ret else {
+        bail!("analyze failed: {}", display_val(&ret));
+    };
+    let fields = expect_record(*payload, "analysis-result")?;
+    match pop_field(&fields, name) {
+        Some(Val::List(items)) => Ok(items),
+        other => bail!("`{name}`: {other:?}"),
+    }
+}
+
+/// The component hands out the library's verdicts, one by one, and its messages
+/// never call anything safe. In the first two modules the access traps
+/// (`statements.rs` runs them).
+#[test]
+fn component_returns_the_librarys_verdicts() -> Result<()> {
+    let path = component_path();
+    if component_missing_skip(&path) {
+        return Ok(());
+    }
+    let looping = |access: &str| {
+        format!(
+            r#"(module (memory 1) (func (export "f") (local $a i32)
+                 loop $l
+                   block local.get $a {access} end
+                   i32.const 65536 local.set $a
+                   nop
+                   br $l
+                 end))"#
+        )
+    };
+    let modules = [
+        looping("i32.load drop"),
+        looping("i32.const 1 i32.store"),
+        r#"(module (memory 1) (func (export "f") (param i32 i32) (result i32)
+             local.get 0 local.get 1 i32.div_s
+             local.get 0 i32.const 7 i32.div_u i32.add
+             i32.const 8 i32.load i32.add))"#
+            .to_string(),
+    ];
+    let mut kinds = std::collections::BTreeSet::new();
+    for wat in &modules {
+        let bytes = wat::parse_str(wat)?;
+        let ret = invoke_analyze(&path, &bytes)?;
+        let mut got = Vec::new();
+        for v in result_field(ret.clone(), "trap-checks")? {
+            let f = expect_record(v, "trap-check")?;
+            let text = |name: &str| match pop_field(&f, name) {
+                Some(Val::String(s) | Val::Enum(s)) => Ok(s),
+                other => bail!("`{name}`: {other:?}"),
+            };
+            got.push((
+                expect_u32(pop_field(&f, "func-index"), "func-index")?,
+                expect_u32(pop_field(&f, "pc"), "pc")?,
+                text("op")?,
+                text("kind")?,
+                text("verdict")?,
+            ));
+        }
+        let library =
+            scry_analyze_core::analyze(bytes, scry_analyze_core::AnalysisConfig::default())
+                .map_err(|e| anyhow!("{e:?}"))?;
+        let want: Vec<_> = library
+            .trap_checks
+            .iter()
+            .map(|t| {
+                use scry_analyze_core::{TrapKind, TrapVerdict};
+                let kind = match t.kind {
+                    TrapKind::DivByZero => "div-by-zero",
+                    TrapKind::SignedOverflow => "signed-overflow",
+                    TrapKind::OutOfBounds => "out-of-bounds",
+                };
+                let verdict = match t.verdict {
+                    TrapVerdict::ProvenSafe => "proven-safe",
+                    TrapVerdict::PotentialTrap => "potential-trap",
+                };
+                (
+                    t.func_index,
+                    t.pc,
+                    t.op.clone(),
+                    kind.into(),
+                    verdict.into(),
+                )
+            })
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(got, want, "{wat}");
+        kinds.extend(got.into_iter().map(|t| (t.3, t.4)));
+        for d in result_field(ret, "diagnostics")? {
+            let said = display_val(&d).to_lowercase();
+            assert!(!said.contains("safe"), "{said}");
+        }
+    }
+    // Every kind and both verdicts were compared.
+    assert_eq!(kinds.len(), 5, "{kinds:?}");
+    Ok(())
 }

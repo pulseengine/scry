@@ -93,9 +93,9 @@ fn function_stack_to_wit(f: ac::FunctionStack) -> wit::FunctionStack {
 
 fn stack_usage_to_wit(s: ac::StackUsage) -> wit::StackUsage {
     wit::StackUsage {
-        sp_global: s.sp_global,
         functions: s.functions.into_iter().map(function_stack_to_wit).collect(),
         max_stack_bytes: stack_bound_to_wit(s.max_stack_bytes),
+        reason: s.reason,
     }
 }
 
@@ -116,9 +116,23 @@ fn result_to_wit(r: ac::AnalysisResult) -> wit::AnalysisResult {
             .map(taint_finding_to_wit)
             .collect(),
         stack_usage: stack_usage_to_wit(r.stack_usage),
-        verified_premises: wit::FusionPremises {
-            bounded_memory: r.verified_premises.bounded_memory,
-            closed_world: r.verified_premises.closed_world,
+        trap_checks: r.trap_checks.into_iter().map(trap_check_to_wit).collect(),
+    }
+}
+
+fn trap_check_to_wit(t: ac::TrapCheck) -> wit::TrapCheck {
+    wit::TrapCheck {
+        func_index: t.func_index,
+        pc: t.pc,
+        op: t.op,
+        kind: match t.kind {
+            ac::TrapKind::DivByZero => wit::TrapKind::DivByZero,
+            ac::TrapKind::SignedOverflow => wit::TrapKind::SignedOverflow,
+            ac::TrapKind::OutOfBounds => wit::TrapKind::OutOfBounds,
+        },
+        verdict: match t.verdict {
+            ac::TrapVerdict::ProvenSafe => wit::TrapVerdict::ProvenSafe,
+            ac::TrapVerdict::PotentialTrap => wit::TrapVerdict::PotentialTrap,
         },
     }
 }
@@ -240,17 +254,9 @@ fn taint_finding_to_wit(f: ac::TaintFinding) -> wit::TaintFinding {
     wit::TaintFinding {
         func_index: f.func_index,
         pc: f.pc,
-        kind: finding_kind_to_wit(f.kind),
         source_label: label_to_wit(f.source_label),
         sink_label: label_to_wit(f.sink_label),
         message: f.message,
-    }
-}
-
-fn finding_kind_to_wit(k: ac::TaintFindingKind) -> wit::TaintFindingKind {
-    match k {
-        ac::TaintFindingKind::HighResultExplicit => wit::TaintFindingKind::HighResultExplicit,
-        ac::TaintFindingKind::HighResultImplicit => wit::TaintFindingKind::HighResultImplicit,
     }
 }
 
@@ -263,7 +269,7 @@ fn label_to_wit(l: ac::SecurityLabel) -> wit::SecurityLabel {
 
 fn error_to_wit(e: ac::AnalyzeError) -> wit::AnalyzeError {
     match e {
-        ac::AnalyzeError::InvalidModule(m) => wit::AnalyzeError::InvalidModule(m),
+        ac::AnalyzeError::UnreadableModule(m) => wit::AnalyzeError::UnreadableModule(m),
         ac::AnalyzeError::InvalidConfig(m) => wit::AnalyzeError::InvalidConfig(m),
         ac::AnalyzeError::Internal(m) => wit::AnalyzeError::Internal(m),
     }

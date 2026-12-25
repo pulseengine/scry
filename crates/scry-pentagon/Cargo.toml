@@ -1,6 +1,6 @@
 [package]
 name = "scry-sai-pentagon"
-description = "Pure Pentagons weakly-relational abstract domain for scry (FEAT-044, AC-014; Logozzo-Fähndrich intervals + strict-less-than for sound bounds/OOB-trap detection)."
+description = "Pure Pentagons weakly-relational abstract domain for scry (FEAT-044, AC-014; Logozzo-Fähndrich intervals + strict-less-than)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

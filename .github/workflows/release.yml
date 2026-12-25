@@ -6,7 +6,7 @@ name: Release
 #   * a CycloneDX SBOM for the workspace
 #   * SHA256SUMS over all release assets
 #   * cosign keyless OIDC signatures
-#   * SLSA v1 provenance via actions/attest-build-provenance
+#   * SLSA v1 provenance for the component via actions/attest-build-provenance
 #   * a GitHub Release entry uploading all of the above
 #
 # Workflow-injection safety: every value sourced from outside the
@@ -25,17 +25,35 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  # One run per tag, however it was started: a pushed tag or a manual start.
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+# Each job asks for more only if it needs it.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
-  # Read main's CI run on the tagged commit for the North Star O3 input.
-  actions: read
+  contents: read
 
 jobs:
+
+  # The tag is looked up once. Every job builds this commit, so one release
+  # never holds files from two commits, also when the tag moves during the run
+  # or before "Re-run failed jobs".
+  commit:
+    name: Look up the tagged commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      # refs/tags/ only: a branch name or a SHA as input fails here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - id: sha
+        run: |
+          sha=$(git rev-parse HEAD)
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no commit id: '$sha'"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   # ── Native binaries (DD-023) ──────────────────────────────────────────
   # DD-008 made the wasm component the PRIMARY deliverable and allowed "an
@@ -45,7 +63,7 @@ jobs:
   # shipped 59 assets and zero binaries.
   #
   # These MUST run on GitHub-hosted runners: the pulseengine self-hosted fleet
-  # is Linux-only, so macOS and Windows targets cannot build there. That makes
+  # is Linux-only, so the macOS target cannot build there. That makes
   # the hosted dependency structural rather than un-migrated work (scry#205).
   #
   # The artifacts fold into the EXISTING release-assets/ staging directory, so
@@ -53,7 +71,9 @@ jobs:
   # signing path would be a second thing that can silently not run.
   build-binaries:
     name: Build ${{ matrix.target }}
+    needs: [commit]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     env:
       # The tag being released: the pushed tag, or the `tag` input of a manual
       # dispatch. GITHUB_REF is refs/heads/main on a dispatch, which made run
@@ -65,11 +85,9 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            archive: tar.gz
             can_run: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
-            archive: tar.gz
             cross: true
             can_run: false   # cross-compiled: not executable on an x86 builder
           # STATIC musl builds alongside the gnu ones (scry#223). The gnu
@@ -81,21 +99,14 @@ jobs:
           # floor for the whole toolchain.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            archive: tar.gz
             musl: true
             can_run: true    # static x86_64: runs on the x86_64 builder
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04
-            archive: tar.gz
             cross: true
             can_run: false   # cross-compiled: not executable on an x86 builder
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: tar.gz
-            can_run: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
             can_run: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,9 +114,7 @@ jobs:
           # A manual dispatch (workflow_dispatch, input `tag`) builds the TAGGED
           # source with this workflow file, so a release-workflow fix can finish
           # an existing tag without moving it.
-          # The input is resolved under refs/tags/ only, so a branch name or a
-          # SHA fails the checkout instead of being built and signed.
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ needs.commit.outputs.sha }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.0
@@ -116,7 +125,8 @@ jobs:
 
       - name: Install cross
         if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        # The revision that built v3.4.0.
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
 
       - name: Install musl toolchain
         if: matrix.musl
@@ -128,7 +138,7 @@ jobs:
 
       - name: Build (cross)
         if: matrix.cross
-        run: cross build --release --target ${{ matrix.target }} -p scry-sai-mcp -p scry-sai-viz
+        run: cross build --locked --release --target ${{ matrix.target }} -p scry-sai-mcp -p scry-sai-viz
 
       # scry#152 shipped a component announcing `scry 0.0.0`, and scry#215
       # found the coverage evidence measures a different binary than the
@@ -142,9 +152,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${RELEASE_REF#refs/tags/}"; EXPECTED="${VERSION#v}"
-          EXT=""; [ "${{ matrix.archive }}" = "zip" ] && EXT=".exe"
           for bin in scry-mcp scry-viz; do
-            P="target/${{ matrix.target }}/release/${bin}${EXT}"
+            P="target/${{ matrix.target }}/release/${bin}"
             ACTUAL="$("$P" --version)"
             if [ "$ACTUAL" != "$bin $EXPECTED" ]; then
               echo "::error::$bin --version said '$ACTUAL', tag expects '$bin $EXPECTED'"
@@ -197,23 +206,16 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          ARCHIVE_KIND: ${{ matrix.archive }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_REF#refs/tags/}"
-          EXT=""; [ "$ARCHIVE_KIND" = "zip" ] && EXT=".exe"
           mkdir -p staging
           for bin in scry-mcp scry-viz; do
-            cp "target/${TARGET}/release/${bin}${EXT}" staging/
+            cp "target/${TARGET}/release/${bin}" staging/
           done
           cp README.md LICENSE* staging/ 2>/dev/null || true
-          if [ "$ARCHIVE_KIND" = "zip" ]; then
-            ARCHIVE="scry-${VERSION}-${TARGET}.zip"
-            (cd staging && 7z a "../$ARCHIVE" .)
-          else
-            ARCHIVE="scry-${VERSION}-${TARGET}.tar.gz"
-            tar -czf "$ARCHIVE" -C staging .
-          fi
+          ARCHIVE="scry-${VERSION}-${TARGET}.tar.gz"
+          tar -czf "$ARCHIVE" -C staging .
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -226,14 +228,20 @@ jobs:
     name: Build, sign, and release
     # FEAT-109 (#237): the MC/DC evidence is built BEFORE the release, so it is
     # staged with every other asset and covered by SHA256SUMS + cosign.
-    needs: [build-binaries, mcdc-evidence]
+    needs: [commit, build-binaries, mcdc-evidence]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      # Read main's CI run on the tagged commit for the North Star O3 input.
+      actions: read
     steps:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ needs.commit.outputs.sha }}
           fetch-depth: 0
 
       - name: Resolve version from tag
@@ -254,6 +262,13 @@ jobs:
           BARE="${TAG#v}"
           echo "VERSION=$TAG" >> "$GITHUB_ENV"
           echo "BARE_VERSION=$BARE" >> "$GITHUB_ENV"
+
+      # A published release is never changed. If only crates.io is missing,
+      # start publish-to-crates-io.yml by hand (docs/releasing.md).
+      - name: Stop if this version is already published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash tools/ci/release-state.sh not-published "$VERSION"
 
       - name: Install Nix
         # FEAT-012: scry's MODULE.bazel registers the Rocq toolchain
@@ -325,7 +340,7 @@ jobs:
           echo "::notice::$ASSET passed the soundness harness; a truncated copy failed it, as it must"
 
       - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
 
       - name: Generate workspace SBOM
         run: |
@@ -392,7 +407,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           found=0
-          for f in native-archives/*.tar.gz native-archives/*.zip; do
+          for f in native-archives/*.tar.gz; do
             cp "$f" "release-assets/$(basename "$f")"; found=$((found+1))
           done
           # Fail closed: build-binaries is a `needs:` dependency, so zero
@@ -440,7 +455,7 @@ jobs:
         run: |
           set -euo pipefail
           N="$RUNNER_TEMP/north-star"; mkdir -p "$N"
-          SHA=$(git rev-parse "$VERSION^{commit}")
+          SHA=$(git rev-parse HEAD)
           ARGS=(--repo "$REPO" --version-tag "$VERSION" --generated-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
           if gh api "repos/$REPO/rules/branches/main" \
               --jq '.[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context' \
@@ -491,7 +506,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          for asset in *.wasm *.cdx.json *.tar.gz *.zip; do
+          for asset in *.wasm *.cdx.json *.tar.gz; do
             [ -f "$asset" ] || continue
             cosign sign-blob --yes \
               --output-signature "${asset}.sig" \
@@ -533,19 +548,28 @@ jobs:
           fi
           cat release-notes.md
 
-      - name: Create GitHub Release
+      # A draft first: nobody sees it until every check below has passed. A
+      # draft left over from a failed run is replaced.
+      - name: Create the release as a draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release create "$VERSION" \
+          bash tools/ci/release-state.sh not-published "$VERSION"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            | jq -r --arg t "$VERSION" '.[] | select(.draft and .tag_name == $t) | .id' \
+            | while read -r id; do
+                echo "::notice::removing the draft left by an earlier run ($id)"
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+              done
+          gh release create "$VERSION" --draft \
             --title "$VERSION" \
             --notes-file release-notes.md \
             --verify-tag \
             release-assets/*
 
-      # FEAT-109 (#237): every primary asset of the PUBLISHED release is in the
-      # signed manifest, and every manifest entry was published. Signatures,
+      # FEAT-109 (#237): every primary asset of the uploaded draft is in the
+      # signed manifest, and every manifest entry was uploaded. Signatures,
       # certificates and the manifest's own files are the only exemptions.
       - name: Every primary asset is inside the signed manifest
         env:
@@ -564,6 +588,37 @@ jobs:
             exit 1
           fi
           echo "::notice::$(wc -l < manifest.txt) primary assets, all inside the signed manifest"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The tag must still name the commit that all jobs built.
+          NOW=$(git ls-remote origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | tail -1 | cut -f1)
+          BUILT=$(git rev-parse HEAD)
+          if [ "$NOW" != "$BUILT" ]; then
+            echo "::error::tag $VERSION is at ${NOW:-nothing}, but this job built $BUILT"; exit 1
+          fi
+          # Last step: a failure here would skip the crates and the dashboard, so
+          # an error only counts if the release is not public after all.
+          gh release edit "$VERSION" --draft=false ||
+            bash tools/ci/release-state.sh published "$VERSION"
+
+  # Last, and only after the release job succeeded (FEAT-115): a version on
+  # crates.io can't be taken back, so nothing goes there for a release that
+  # failed to build, test or sign. Crates that are already online are skipped.
+  publish-crates:
+    name: Publish to crates.io
+    needs: [commit, release]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-to-crates-io.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      commit: ${{ needs.commit.outputs.sha }}
+    secrets:
+      CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
 
   # ── MC/DC evidence bundle (witness) ──────────────────────────────────
   #
@@ -588,7 +643,9 @@ jobs:
   # `verdict-evidence/suite-index.html` before relying on it.
   mcdc-evidence:
     name: MC/DC evidence bundle
+    needs: [commit]
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
@@ -596,7 +653,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ needs.commit.outputs.sha }}
 
       - name: Resolve version from tag
         env:
@@ -684,7 +741,7 @@ jobs:
   # job only renders the dashboard.
   publish-pages:
     name: Publish verification dashboard to GitHub Pages
-    needs: [release]
+    needs: [commit, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
@@ -700,11 +757,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A manual dispatch builds the TAGGED source with this workflow.
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-          # scry#132: the delta view resolves the PREVIOUS tag, so this job
-          # needs tags and history. Without it `git tag --list` is empty and the
-          # step silently rendered nothing (delta.html 404 on v3.2.5).
-          fetch-depth: 0
+          ref: ${{ needs.commit.outputs.sha }}
 
       - name: Resolve version from tag
         env:
@@ -762,69 +815,6 @@ jobs:
             crates/scry-mcdc/target/wasm32-wasip1/release/scry_mcdc.wasm \
             -o "$GITHUB_WORKSPACE/dist/self-analysis.html" \
             --title "scry ${VERSION} — self-analysis (scry_mcdc.wasm)"
-
-      # FEAT-072: a release-over-release delta, keyed on stable obligation
-      # identity. Answers "what actually moved since the last release?" — the
-      # question the single-snapshot dashboard has never been able to answer,
-      # because (func_index, pc) shifts on every edit.
-      #
-      # It reports what CHANGED and asserts no verdict (scry#122 / DD-022); the
-      # page carries that constraint in its own copy and a unit test greps for
-      # it. `continue-on-error` because a missing or unbuildable previous tag
-      # is a fact about the history, not a reason to block a release — the
-      # landing page links this view only when it exists.
-      - name: Render release delta vs the previous tag (FEAT-072)
-        continue-on-error: true
-        run: |
-          # scry#132: every exit path MUST print why. The first version of this
-          # step produced ZERO output and a 404: GitHub's default shell is
-          # `bash -e`, `set -uo pipefail` does not turn that off, and `grep -v`
-          # exits 1 on empty input — so it aborted on the PREV= line, before the
-          # "no previous tag" message it was supposed to print. A
-          # continue-on-error step that says nothing is indistinguishable from
-          # one that never ran, which is how this shipped broken in v3.2.5.
-          set -uo pipefail
-          status() { echo "DELTA-STEP: $1"; }
-          PREV="$(git tag --list 'v*' --sort=-v:refname | grep -v "^${VERSION}$" | head -1 || true)"
-          if [[ -z "$PREV" ]]; then
-            status "SKIPPED — no previous tag found (tags fetched: $(git tag --list 'v*' | wc -l | tr -d ' '))"
-            exit 0
-          fi
-          status "rendering $PREV -> $VERSION"
-          WT="$(mktemp -d)/prev"
-          if ! git worktree add --detach -q "$WT" "$PREV"; then
-            status "SKIPPED — cannot check out $PREV"; exit 0
-          fi
-          # scry#215: build BOTH sides of the delta with the same rustc. The
-          # worktree is the PREVIOUS tag, which predates
-          # crates/scry-mcdc/rust-toolchain.toml, so without this copy the old
-          # side compiles under whatever @stable resolves to while the new side
-          # is pinned — and the delta would attribute compiler-induced
-          # differences to source change, which is the one thing FEAT-072
-          # exists to isolate. Measured locally, witness held constant: rustc
-          # 1.96.1 -> 1.91.1 alone moved decisions_total 1626 -> 1677,
-          # conditions_proved 395 -> 382, decisions_full_mcdc 18 -> 16. That is
-          # far larger than most real source deltas.
-          if [[ -f crates/scry-mcdc/rust-toolchain.toml ]]; then
-            cp crates/scry-mcdc/rust-toolchain.toml "$WT/crates/scry-mcdc/"
-            status "pinned the $PREV side to $(sed -n 's/^channel = "\(.*\)"/\1/p' crates/scry-mcdc/rust-toolchain.toml)"
-          else
-            status "WARNING — no rust-toolchain.toml to copy; the two sides of this delta may use different compilers (scry#215)"
-          fi
-          if ! ( cd "$WT/crates/scry-mcdc" && cargo build --release --target wasm32-wasip1 -q ); then
-            status "SKIPPED — $PREV does not build"; exit 0
-          fi
-          cargo run --locked --release -p scry-sai-viz -- delta \
-            "$WT/crates/scry-mcdc/target/wasm32-wasip1/release/scry_mcdc.wasm" \
-            crates/scry-mcdc/target/wasm32-wasip1/release/scry_mcdc.wasm \
-            -o "$GITHUB_WORKSPACE/dist/delta.html" \
-            --title "${PREV} → ${VERSION} (by stable obligation identity)"
-          git worktree remove --force "$WT" 2>/dev/null || true
-          if [[ -s "$GITHUB_WORKSPACE/dist/delta.html" ]]; then
-            status "OK — wrote dist/delta.html ($(wc -c <"$GITHUB_WORKSPACE/dist/delta.html" | tr -d ' ') bytes)"
-          else
-            status "FAILED — the renderer produced no dist/delta.html"
-          fi
 
       - name: Build landing page (scry-viz index)
         run: |

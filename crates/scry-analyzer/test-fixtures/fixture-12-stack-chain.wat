@@ -7,8 +7,8 @@
 ;;
 ;; Frames: inner = 8, mid = 32, outer = 16.
 ;; Worst case along the deepest path outer -> mid -> inner = 16 + 32 + 8 = 56.
-;; The concrete peak shadow-stack decrement on that path is exactly 56 bytes,
-;; so scry's reported max-shadow-stack-bytes (56) is a sound (here exact) bound.
+;; The concrete peak shadow-stack decrement on that path is exactly 56 bytes.
+;; Since v4.0.0 scry reports `unknown` for every stack size.
 (module
   (global (mut i32) (i32.const 65536))   ;; global 0 = __stack_pointer
 

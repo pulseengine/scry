@@ -10,9 +10,7 @@ authors.workspace = true
 # Pure library. Intentionally zero dependencies: the same source compiles
 # both into the `wasm32-wasip2` scry-analyzer component (#![no_std] +
 # alloc) and natively into the scry-host-tests harness, so the
-# encode->decode->project round-trip is mechanically falsifiable on the
-# native cargo path even while the live component `analyze()` round-trip
-# stays blocked by the wac-compose / wasmtime-45 limitation.
+# encode->decode->project round-trip can be tested natively.
 [lib]
 name = "scry_provenance"
 path = "src/lib.rs"

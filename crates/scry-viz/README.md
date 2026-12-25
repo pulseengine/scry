@@ -4,7 +4,7 @@ Static-HTML visualization of a [scry](https://github.com/pulseengine/scry)
 `AnalysisResult` — the analyzer's own analogue of the witness-viz MC/DC
 truth-table site, but for scry's static-analysis output.
 
-Part of [scry](https://pulseengine.eu): a sound Wasm static analyzer. This is
+Part of [scry](https://pulseengine.eu): a Wasm static analyzer. This is
 a plain `std` host tool (binary `scry-viz` + library `scry_viz`) that consumes
 the published analyzer library [`scry-sai-core`](https://crates.io/crates/scry-sai-core)
 — no WIT, no component, no `wasmtime`.
@@ -14,17 +14,17 @@ the published analyzer library [`scry-sai-core`](https://crates.io/crates/scry-s
 A single self-contained HTML page (no server, no JavaScript, no external
 assets) with:
 
-- **Summary** — module SHA-256, schema, worst-case shadow-stack bound,
-  stack-pointer global, and headline counts.
+- **Summary** — module SHA-256, schema, stack size (always
+  unknown in this version, with the reason), and headline counts.
 - **Functions** — per function: **name** (resolved from the wasm `name`
   section / export / import, and **demangled** for Rust `_ZN…`/`_R…` and C++
   `_Z…` with a `rust`/`c++` language tag — raw symbol on hover) · **kind**
   badges (import · `export "run"` · defined) · reachable-from-exports? ·
-  recursive? · params · shadow-stack frame · worst-case stack · program-point
+  recursion seen · params · stack (always unknown in this version) · program-point
   count. Rows are anchored; long names are ellipsized with the full name on
   hover.
 - **Taint findings / Provenance** — shown only when present: noninterference
-  findings (func:pc · explicit/implicit · High→Low · message) and the meld
+  findings (func:pc · High→Low · message) and the meld
   component-provenance fusion origin map.
 - **Call graph** — caller · pc · `call`/`call_indirect` · resolved targets ·
   soundness tag. Caller and targets are **named links** (`1 compute →
@@ -37,7 +37,7 @@ assets) with:
   (`func 1 · compute`): for each visited `pc`, the abstract `locals` *and* the
   abstract **operand stack** (bottom → top). A singleton interval shows as a
   bare constant (`i32 42`), the full domain as `⊤`, and an empty operand stack
-  as an explicit `(empty)`.
+  as `(not reported)`.
 
 ## Usage
 
@@ -72,11 +72,11 @@ std::fs::write("report.html", html)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Soundness posture
+## What the page claims
 
 scry-viz is a **faithful rendering**: it re-derives nothing and asserts nothing
 beyond what the `AnalysisResult` already states. Every value shown is a verbatim
-projection of an analyzer field. An empty operand-stack renders as `(empty)` —
+projection of an analyzer field. An empty operand stack renders as `(not reported)` —
 the analyzer's honest "no operand-stack info here" (e.g. at a write-set-havoc
 point), never a claim that the concrete stack is empty. Attacker-influenced
 strings (diagnostic messages, schema URL, module name) are HTML-escaped.

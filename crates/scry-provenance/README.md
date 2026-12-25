@@ -12,9 +12,8 @@ findings in component-level terms.
 
 The wire format is the strict little-endian binary **`SCPV` v3** (scry#63 /
 meld#313): the canonical shape both meld (producer) and scry (consumer) build
-to. v3 carries, in the section, the **fusion premises** meld knows by
-construction — `bounded_memory` and `closed_world` — a `fused_module_sha256`
-binding, a UTF-8 `component_id`, and an optional per-entry `code_range`. The
+to. v3 carries, in the section, the **fusion premises** meld claims — `bounded_memory` and `closed_world` — a `fused_module_sha256`
+(not compared with the module), a UTF-8 `component_id`, and an optional per-entry `code_range`. The
 decoder is strict: a bad magic, unknown version, malformed flag, non-UTF-8 id,
 truncation, or trailing bytes is a hard error, never a partial parse.
 

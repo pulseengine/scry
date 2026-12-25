@@ -11,9 +11,7 @@ authors.workspace = true
 # compiles both into the wasm32-wasip2 wasm-lattice component
 # (#![no_std] + alloc, where it backs the WIT `octagon-*` exports) and
 # natively into the scry-host-tests harness, so the lattice laws and
-# concretization soundness are mechanically falsifiable on the native
-# cargo path even while the live component `analyze()` round-trip stays
-# blocked by the wac-compose / wasmtime-45 limitation. Mirrors
+# concretization soundness can be tested natively. Mirrors
 # scry-taint / scry-provenance.
 [lib]
 name = "scry_octagon"

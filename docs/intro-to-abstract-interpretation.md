@@ -203,7 +203,8 @@ The v0.1 scry can:
 - Walk every reachable instruction in every reachable function.
 - For each `i32` and `i64` local, compute the interval of values
   it could hold at every program point.
-- Emit those intervals as a JSON invariant bundle.
+- Return those intervals to the caller. (A JSON format is specified; no program
+  writes it yet.)
 - (Coming soon — see [[FEAT-001]] acceptance criterion #3.) Verify
   end-to-end that running the program on any concrete input
   produces values inside the abstract intervals scry computed.
@@ -249,8 +250,8 @@ values instead of one value at a time, so you learn about every
 possible input simultaneously. The "set" is shaped by an abstract
 domain (intervals, octagons, regions) chosen to be cheap enough to
 compute but expressive enough to prove what you care about.
-**Sound** means the analyzer never misses real behaviors — false
-alarms are allowed; missed behaviors are not. scry brings sound
+**Sound** means that the method misses no real behavior — false
+alarms are allowed; missed behaviors are bugs. scry brings sound
 abstract interpretation to WebAssembly so the PulseEngine pipeline
 can earn the third DO-333 technique-class credit alongside the
 deductive proofs (Verus, Rocq) and bounded model checking (Kani)

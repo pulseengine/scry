@@ -5,8 +5,7 @@
 //! description of scry's `analysis-result`. It is pure native — plain
 //! serde structs + `serde_json` + the `jsonschema` crate — with no
 //! wasmtime / component model involved, so it runs under `cargo test`
-//! even though the component-loading tests in `tests/soundness.rs` skip
-//! on the wac-compose/wasmtime limitation.
+//! without the component.
 //!
 //! Why plain serde structs (not the WIT bindings): the whole point of
 //! FEAT-008 is that loom consumes the JSON contract WITHOUT coupling to
@@ -25,11 +24,7 @@
 //!   * a singleton, `sound` call-edge target set      -> devirtualize
 //!
 //! Honest constraint: this is a HAND-CONSTRUCTED value, not the output
-//! of a live `analyze()` call. CI cannot drive a live analyze->JSON
-//! round-trip because the composed component uses wac
-//! `--import-dependencies` (root-level component imports) that wasmtime
-//! 45 rejects — see the module doc in `tests/soundness.rs`. The v0.6.0
-//! deliverable is the contract plus this mechanical validation.
+//! of a live `analyze()` call.
 
 #![forbid(unsafe_code)]
 
@@ -61,16 +56,14 @@ struct AnalysisResult {
     taint_findings: Vec<TaintFinding>,
 }
 
-/// FEAT-009 — serde mirror of WIT `taint-finding`. The `kind`,
-/// `source-label`, and `sink-label` enums are modelled as strings; the
+/// FEAT-009 — serde mirror of WIT `taint-finding`. The
+/// `source-label` and `sink-label` enums are modelled as strings; the
 /// schema's enum constraint is what pins their legal values.
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct TaintFinding {
     func_index: u32,
     pc: u32,
-    /// "high-result-explicit" | "high-result-implicit".
-    kind: String,
     /// Always "high" for a finding.
     source_label: String,
     /// Always "low" for a finding.
@@ -334,16 +327,14 @@ fn representative_result() -> AnalysisResult {
                 },
             ],
         }),
-        // FEAT-009: a representative noninterference finding — function
-        // 3's Low-declared result carries High via an implicit flow.
+        // FEAT-009: a result that may depend on a secret.
         taint_findings: vec![TaintFinding {
             func_index: 3,
             pc: 7,
-            kind: "high-result-implicit".to_string(),
             source_label: "high".to_string(),
             sink_label: "low".to_string(),
-            message: "result 0 of function 3 is declared Low but carries High via an \
-                      implicit flow"
+            message: "scry cannot rule out that result 0 of function 3 depends on a \
+                      secret parameter"
                 .to_string(),
         }],
     }
@@ -602,6 +593,11 @@ fn taint_findings_optional_and_tight() {
         validator.is_valid(&without),
         "a v0.7 document with no taint-findings must still validate (backward compat)"
     );
+
+    // Documents of versions before 4.0.0 carry a `kind`.
+    let mut old = with_tf.clone();
+    old["taint-findings"][0]["kind"] = serde_json::json!("high-result-implicit");
+    assert!(validator.is_valid(&old), "an older document stays valid");
 
     // Malformed: an unknown `kind` enum value.
     let mut bad = with_tf.clone();

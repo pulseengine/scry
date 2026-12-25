@@ -109,6 +109,4 @@ admit-free core it extends.
   *import* itself — using their mechanization as the concrete model rather
   than scry's own re-modeling — remains the open TE-004 slice.)*
 
-As with [[FEAT-008]], the live `analyze()` round-trip stays gated by the
-wac_compose / wasmtime-45 root-import limitation, so the octagon algebra
-is falsified natively rather than via a live component call.
+The octagon algebra is tested natively.

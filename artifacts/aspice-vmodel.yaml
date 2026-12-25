@@ -79,7 +79,7 @@ artifacts:
     description: >
       Downstream consumers (synth's footprint proof, loom's optimizer) need
       scry's results as sound, over-approximate, machine-readable facts —
-      call graph, reachability, shadow-stack bound, operand stack, provenance —
+      call graph, reachability, operand stack, provenance —
       they can build proofs on without re-deriving them.
     tags: [aspice, interop]
     fields:
@@ -139,7 +139,7 @@ artifacts:
     status: accepted
     description: >
       scry shall surface its analysis as sound, over-approximate, documented
-      outputs — call graph + reachability, shadow-stack bound, per-program-point
+      outputs — call graph + reachability, per-program-point
       invariants incl. operand stack, fusion provenance — with a stated
       soundness contract, consumable as a library and inspectable as a static
       visualization.

@@ -1,5 +1,9 @@
 # fixture-14-stack-dynamic
 
+> **History.** scry 4.0.0 reports no stack sizes. The figures and the tests
+> named below belong to versions 1.10 to 3.4.0. The module is still analysed by
+> the test suite.
+
 FEAT-021 **slice-1** corpus — dynamic frame → **Unknown** (DD-016 guardrail 1).
 
 `$dyn` subtracts a *runtime* value (the param — an `alloca`-style

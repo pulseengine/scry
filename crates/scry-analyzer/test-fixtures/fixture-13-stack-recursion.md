@@ -1,5 +1,9 @@
 # fixture-13-stack-recursion
 
+> **History.** scry 4.0.0 reports no stack sizes. The figures and the tests
+> named below belong to versions 1.10 to 3.4.0. The module is still analysed by
+> the test suite.
+
 FEAT-021 **slice-1** corpus — recursion → **Unbounded** (DD-016 guardrail 2).
 
 A self-recursive `$rec` (a `call $rec` in its body) makes the call graph have a

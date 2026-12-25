@@ -3,9 +3,7 @@
 //!
 //! The lattice algebra ships inside the `wasm-lattice` Wasm component,
 //! whose WIT `label-*` exports delegate to the pure `scry-taint` crate.
-//! Because the live `analyze()` round-trip is still gated by the
-//! wac_compose / wasmtime-45 root-import limitation (see
-//! `tests/soundness.rs`), we falsify the *exact shipped lattice code*
+//! We falsify the *exact shipped lattice code*
 //! here on the native cargo path by exercising `scry-taint` directly —
 //! the same crate the component compiles in. This is the taint analogue
 //! of `tests/provenance.rs`.

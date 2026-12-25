@@ -1,5 +1,9 @@
 # fixture-12-stack-chain
 
+> **History.** scry 4.0.0 reports no stack sizes. The figures and the tests
+> named below belong to versions 1.10 to 3.4.0. The module is still analysed by
+> the test suite.
+
 FEAT-021 **slice-1** corpus — the worst-case shadow-stack bound (the AbsInt
 StackAnalyzer analogue for the Wasm linear-memory shadow stack, DD-016).
 

@@ -17,8 +17,10 @@ consume scry invariants without coupling to scry's WIT bindings.
 - JSON Schema dialect: draft 2020-12
 - Realizes [[FEAT-008]]; satisfies [[REQ-004]]; decided in [[DD-007]].
 
-The contract is the serialized form of the WIT `analysis-result`
-(`crates/scry-analyzer/wit/scry.wit`). It introduces no new types — it is a
+No scry program writes this JSON yet. The contract covers a part of the WIT
+`analysis-result` (`crates/scry-analyzer/wit/scry.wit`): it has no `trap-checks`
+and no `stack-usage`, and it refuses unknown fields, so a complete
+result does not fit it. It introduces no new types — it is a
 projection of the existing `invariant-bundle` / `call-graph` (list of
 `call-edge`) / `function-summaries` (list of `function-summary`) structures onto
 draft-2020-12 JSON Schema. The WIT remains the source of truth; this schema is
@@ -60,7 +62,7 @@ union. Numeric widths are range-constrained in JSON (`u32`, `s64`).
 | `analysis-result.provenance: option<component-provenance>` | `"provenance"` — object (optional; [[FEAT-002]]) |
 | `component-provenance.origins: list<component-origin>` | `"origins"` — array |
 | `component-origin.fused-func-index: u32` | `"fused-func-index"` — integer u32 |
-| `component-origin.component-id: u32` | `"component-id"` — integer u32 |
+| `component-origin.component-id: string` | `"component-id"` — string |
 | `component-origin.orig-func-index: u32` | `"orig-func-index"` — integer u32 |
 | `invariant-bundle.schema: string` | `"schema"` — `const` = the v1 URI |
 | `invariant-bundle.module-sha256: string` | `"module-sha256"` — `^[0-9a-f]{64}$` (lowercase hex) |
@@ -115,7 +117,8 @@ specific, sound loom rewrite (the substance of [[FEAT-008]]'s loom integration):
   elision. When a load/store address is a `region-pointer` whose `offset`
   interval, plus the access width, is provably within the region's size, the
   access cannot trap. loom elides the dynamic bounds check. Provenance: the
-  region-pointer domain of [[FEAT-005]].
+  region-pointer domain of [[FEAT-005]]. scry returns no `region-pointer` in this
+  version, so there is nothing to elide from it yet.
 
 - Singleton call-edge target set maps to devirtualize `call_indirect` to `call`.
   When a `call-edge` for a `call_indirect` site (`indirect == true`) has exactly
@@ -203,14 +206,7 @@ also asserts the three loom-transform shapes are expressible (a singleton
 interval, a `region-pointer`, and a singleton sound `call-edge`) and that the
 schema rejects malformed instances.
 
-This is a hand-constructed value, not the output of a live `analyze()` call. The
-abstract-side host harness in `crates/scry-host-tests/` is SKIPPED in CI because
-`rules_wasm_component`'s `wac_compose` emits root-level component imports that
-wasmtime 45 rejects (see the module-level doc in
-`crates/scry-host-tests/tests/soundness.rs`). We therefore cannot drive a live
-`analyze()` to JSON round-trip in CI yet. The v0.6.0 deliverable is the contract
-plus its mechanical validation against a representative value; wiring a live
-component round-trip is gated on the compose-toolchain fix. The loom-side
+This is a hand-constructed value, not the output of a live `analyze()` call. The loom-side
 consumption of this contract is tracked as a separate cross-repo issue.
 
 ## v0.8 addition — taint-findings (FEAT-009)
@@ -225,10 +221,10 @@ label:
 
 | JSON field | WIT field | Meaning |
 |---|---|---|
-| `func-index` | `taint-finding.func-index` | Function whose result violates the policy |
-| `pc` | `taint-finding.pc` | Program-counter of the violating site (the function `end`) |
-| `kind` | `taint-finding.kind` | `high-result-explicit` or `high-result-implicit` (data vs control-context flow) |
-| `source-label` | `taint-finding.source-label` | `security-label` of the offending value (`high`) |
+| `func-index` | `taint-finding.func-index` | Function with a result that may depend on a secret |
+| `pc` | `taint-finding.pc` | Offset of the function's final `end` |
+| `kind` | (removed in 4.0.0) | Optional, in documents of older versions only |
+| `source-label` | `taint-finding.source-label` | always `high` |
 | `sink-label` | `taint-finding.sink-label` | declared `security-label` of the sink (`low`) |
 | `message` | `taint-finding.message` | Human-readable description |
 

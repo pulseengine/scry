@@ -359,6 +359,17 @@ pub fn add_diff(o: &Octagon, a: u32, b: u32, c: i64) -> Octagon {
     add_bound(&o, bar(pa), bar(pb), c) // twin: v((2b)^1) - v((2a)^1) ≤ c
 }
 
+/// The recorded bound `c` in `x_a - x_b ≤ c`, if there is one. Reads the stored
+/// matrix without closing it, so a tighter implied bound can be missed.
+pub fn diff_bound(o: &Octagon, a: u32, b: u32) -> Option<i64> {
+    let (pa, pb) = (2 * a as usize, 2 * b as usize);
+    if pa >= o.n() || pb >= o.n() {
+        return None;
+    }
+    let c = o.at(pb, pa);
+    (c != INF).then_some(c)
+}
+
 /// Add the coherent unary upper bound `x_k ≤ c`. Encoded `v(2k) - v(2k+1) =
 /// 2·x_k ≤ 2·c`, i.e. `m[2k+1][2k] = 2c` (self-coherent: its twin is itself).
 pub fn set_upper(o: &Octagon, k: u32, c: i64) -> Octagon {

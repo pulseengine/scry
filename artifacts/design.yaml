@@ -869,6 +869,10 @@ artifacts:
       numbers has exactly the shape of the vacuous oracles. FEAT-073 measures
       WHICH failures occur; REQ-021's adversarial acceptance bar establishes
       THAT each is fixed. Both are required; neither is evidence for the other.
+
+      Changed in v4.0.0: the adjudicator, the harness and the delta view
+      (FEAT-065, FEAT-073, FEAT-072) are removed, so nothing applies these
+      decisions now.
     tags: [ai-agent, dogfood, honesty, observability, v3.3]
     fields:
       decision: >
@@ -968,7 +972,7 @@ artifacts:
       decision: >
         Native binaries for `scry-mcp` and `scry-viz` are built for
         x86_64/aarch64 on linux, aarch64-apple-darwin (Intel macOS dropped
-        fleet-wide, 2026-11-20) and x86_64-pc-windows-msvc,
+        fleet-wide, 2026-11-20) and, up to v3.4.0, x86_64-pc-windows-msvc,
         archived, folded into the EXISTING signed SHA256SUMS manifest, and
         published as release assets. The wasm32-wasip2 component remains the
         analyzer's deliverable. Both are first-class; neither is "the wrapper".
@@ -1007,7 +1011,7 @@ artifacts:
             repo retracts-and-records rather than overwrites (DD-021 precedent).
       residual: >
         THIS MAKES THE HOSTED-RUNNER DEPENDENCY PERMANENT AND STRUCTURAL.
-        macOS and Windows targets cannot build on the pulseengine self-hosted
+        The macOS target (and Windows, up to v3.4.0) cannot build on the self-hosted
         fleet, which is Linux-only (12 runners, labels self-hosted/linux/x64).
         So scry#205's "migrate every job off ubuntu-latest" is no longer the
         right goal — a subset of jobs must stay hosted by construction. Recorded

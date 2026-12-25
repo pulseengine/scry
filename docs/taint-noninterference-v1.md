@@ -21,7 +21,7 @@ A two-point confidentiality lattice, the classic information-flow order:
 ```text
        high   (⊤ — secret; "may depend on a declared High source")
         |
-       low    (⊥ — public; "provably carries no secret")
+       low    (⊥ — public; scry found no secret in it)
 ```
 
 - `join` (⊔) = logical OR — the forward-taint rule: a value derived from
@@ -46,8 +46,9 @@ The analysis is opt-in via `analysis-config.taint-policy`:
 | `high-params` | parameter indices treated as **High** sources, applied at each analyzed function's entry |
 | `low-results` | result indices required to remain **Low** at function exit |
 
-An empty policy taints nothing and reports nothing — behaviour is exactly
-as in v0.7.
+Without `low-results` nothing is reported. With `low-results` but without
+`high-params` a finding is still possible: a value scry does not follow counts as
+High.
 
 ## Propagation
 
@@ -76,9 +77,9 @@ abstract value, plus a **control-context label** (`ctx`).
 
 At function exit the result labels are the top of the value stack. For
 each `low-results` index whose label is High, scry emits a `taint-finding`
-(`func-index`, `pc`, `kind`, `source-label`, `sink-label`, `message`) and
-a `Warning` diagnostic. `kind` distinguishes `high-result-explicit` from
-`high-result-implicit`. Findings are surfaced on the additive
+(`func-index`, `pc`, `source-label`, `sink-label`, `message`) and a
+`Warning` diagnostic. A finding says that scry cannot rule out a dependence on
+a secret, not that there is one. Findings are surfaced on the additive
 `analysis-result.taint-findings` field and the matching `taint-findings`
 block of the v1 invariant contract (see `docs/invariant-schema-v1.md`).
 
@@ -101,10 +102,10 @@ flowchart LR
 Soundness ([[REQ-001]], [[AC-007]]): `high` is the sound top, `join`
 never moves down the lattice, and every unmodelled construct raises to
 High — so forward propagation can only *over*-approximate secret
-dependence. Therefore a result proven `low` is independent of every
-declared High source, and **the absence of a finding implies
-noninterference** (under termination-insensitive assumptions). False
-alarms are possible; missed real flows are not.
+dependence. The absence of a finding is meant to imply noninterference (under
+termination-insensitive assumptions). That is a design goal, tested and not
+proven for the Rust code; versions before 4.0.0 missed real flows. False alarms
+are possible.
 
 Kill-criterion: the label lattice obeys its algebraic laws **and** `join`
 is an upper bound with `high` absorbing. Falsified exhaustively in
@@ -118,7 +119,4 @@ Tainted store/load tracking through linear memory (memory as a sink),
 multi-principal / lattice-of-sets labels, value-sensitive declassification,
 unstructured-control implicit flows (`loop` taint fixpoint, `br_table`
 post-dominator analysis), and the Wanilla shared-benchmark differential
-corpus (FEAT-009 AC#2). As with [[FEAT-008]], the live `analyze()`
-round-trip stays gated by the wac_compose / wasmtime-45 root-import
-limitation, so the lattice and finding shapes are falsified natively
-rather than via a live component call.
+corpus (FEAT-009 AC#2).

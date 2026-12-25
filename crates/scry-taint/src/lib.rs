@@ -14,7 +14,7 @@
 //! ```text
 //!        high   (⊤ — secret; "may depend on a declared High source")
 //!         |
-//!        low    (⊥ — public; "provably carries no secret")
+//!        low    (⊥ — public; scry found no secret in it)
 //! ```
 //!
 //! Forward taint propagation uses [`join`]: a value derived from two
@@ -33,12 +33,12 @@
 
 /// A confidentiality label from the two-point lattice `low ⊑ high`.
 ///
-/// `Low` is the bottom element (provably public); `High` is the top
+/// `Low` is the bottom element (scry found no dependence on a secret); `High` is the top
 /// element (the sound over-approximation for any value that may depend
 /// on a declared secret source).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Label {
-    /// Bottom (⊥): provably public.
+    /// Bottom (⊥): scry found no dependence on a secret.
     Low,
     /// Top (⊤): may carry secret data.
     High,

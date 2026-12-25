@@ -47,14 +47,10 @@ Per-program-point locals snapshot (no locals, no parameters):
 ## Expected diagnostics
 
 Beyond the lattice-probe `Info` the analyzer emits on every run
-(unchanged from v0.2), pc=3 produces one new diagnostic:
+there are none. The verdict on the access is in `trap-checks`:
 
 ```
-severity: Info
-func_index: 0
-pc: 3
-message: "i32.load bounds-check elision safe at pc=3: access \
-         [104, 108) fits in default region of 65536 bytes"
+func-index: 0, pc: 3, op: "i32.load", kind: out-of-bounds, verdict: proven-safe
 ```
 
 No `UnsoundnessFallback` is emitted; locals are NOT degraded to

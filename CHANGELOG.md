@@ -7,6 +7,8 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.0] — 2026-12-23
+
 ### Added
 
 - **Schema `scry/safe-accesses/v2`** (`contracts/scry-safe-accesses-v2.schema.json`,
@@ -16,12 +18,91 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
 
 - **proof-audit runs as a WASI component in CI** (FEAT-105). The Rocq job
   builds `tools/proof-audit` for `wasm32-wasip2`, runs its 23 unit tests under
-  wasmtime 50.0.3, and requires the component to match the native binary
+  wasmtime 51.0.2, and requires the component to match the native binary
   (stdout and exit code) on the real audit, the ledger, the planted-Axiom
-  control, two usage errors and the generated audit file. The same comparison
-  runs under kiln 0.9.1 (covalent layer 2026.11.33) on the `meld fuse
+  control, two usage errors and the generated audit file. A smaller comparison,
+  without the real audit and the planted Axiom, runs under kiln 0.9.1 (covalent layer 2026.12.5) on the `meld fuse
   --reproducible` output, in the
   separate advisory workflow `component-kiln.yml`.
+
+### Changed
+
+- **scry no longer reports stack sizes** (FEAT-021). The sizes in v1.10.0 to
+  v3.4.0 could be too small, and so could those of two repaired versions that
+  were never released. Every figure in `stack-usage` is now `unknown`, and the
+  new field `reason` says why. `unknown` says nothing about how much stack a
+  module needs. **Stack sizes from 1.10.0 to 3.4.0 can be too small; measure
+  again whatever was chosen from them.** The field `sp-global` is gone, because an empty value read as
+  "no stack", and so is the advisory `unbounded-stack`. Code built against the
+  old WIT record must be regenerated.
+- **What scry does not know, it no longer calls safe.** A module that uses a
+  second, shared, 64-bit or custom-page memory, GC types, or an operator
+  outside MVP, sign extension, saturating conversion, bulk memory and tail
+  calls gets no `ProvenSafe` verdict, and a gap names the reason.
+
+- **The component returns the trap verdicts** as `trap-checks`. Until now a
+  component user saw only messages, and those could call an access safe that
+  traps. Code built against the old WIT record must be regenerated.
+
+- **`InvalidModule` is now `UnreadableModule`** (`unreadable-module` in the
+  component). scry also returned it for valid modules that use a proposal the build
+  can't read.
+- **Texts say what scry knows and no more.** The page and the feed state that the
+  Rocq proofs are about models of the algorithms, not about the Rust code, and no
+  longer promise that every verdict holds on all runs.
+
+- **The feed `guidance.json` has format 8** (`guidance_schema`). The class
+  `definite-fault` and the code `unbounded-stack` are gone, and
+  `use-after-drop` and `double-drop` have new names (below). `scry-mcp` answers a
+  query for the old class with an error. `AdvisoryClass::rank()` now returns 0,
+  1, 2 for the remaining classes, before it was 1, 2, 3.
+- **`trap_checks` has an entry for every division, remainder, load and store**,
+  also in code that scry skips or that never runs, so there are more entries than
+  before. A gap's `op` can be a phrase such as `a second memory`.
+- **Don't compare obligation ids of two builds.** The documentation called them
+  stable. After an operator of the same kind is inserted, the same id can name
+  another operation, so a division that still traps can look fixed. The ids have
+  not changed, only what scry says about them.
+- **What scry takes over from meld's provenance section** is now worded as the
+  section's claim. scry compares neither the hash nor the origins.
+- **The WIT package is still called `pulseengine:scry@0.1.0`** although its
+  records and errors changed. The name does not tell the versions apart.
+
+### Removed
+
+- **The comparison of two builds** (FEAT-065, FEAT-072, #122): `scry-viz delta`
+  with its page, `delta.json` and `verify.json`. In the libraries,
+  `verify_against` with its types, and in `scry-sai-viz` `compute_delta`,
+  `render_delta_html`, `render_delta_json`, `render_verify_json`, `Delta`,
+  `DeltaRow` and `AliasStatus`. The command now ends with exit code 2 and says why. It
+  could say PASS although a function now traps, when another function with the
+  same name stopped trapping in the same edit, and FAIL after one instruction
+  that does nothing. Nothing replaces it yet. v3.3.0 and v3.4.0 have this
+  mistake. The public dashboard no longer shows changes between releases.
+- No Windows builds from this version on; v3.4.0 is the last one.
+- **Messages that said more than the verdict.** "bounds-check elision safe" came
+  from an early pass over a loop and could stand next to an access that traps.
+  "call_indirect resolved to N target(s)" could name fewer targets than run. Read
+  `trap-checks` and `call-graph` instead. Other messages now appear once, not
+  once per pass.
+- **`verified-premises`.** It called a module closed although its exports can be
+  called from outside, and an exported memory bounded although others can grow
+  it. The claims in `provenance` are meld's. scry checks only that a module
+  claimed to have bounded memory has no `memory.grow`.
+- **The advisory class `DefiniteFault`.** Its answer was wrong: scry called a
+  handle used after a drop a certain fault, also in code that never runs and for
+  a number the host had given to a new handle. scry still finds the same places
+  and now reports them as `UnprovenObligation`
+  with the codes `possible-use-after-drop` and `possible-double-drop`.
+- **`wrap_gate_sites` in the library**, with `WrapGateSite`, `WrapGateShape` and
+  `WrapGateOutcome` (FEAT-098). It could say `Proven`, "this addition cannot
+  wrap", for one that does: the answer of an early pass over a loop stayed after
+  scry gave up on that loop. v3.4.0 has this mistake. The field was only
+  reported; no verdict was computed from it.
+- **`kind` of a taint finding** ("explicit" or "implicit"), its type
+  `TaintFindingKind`, and the words
+  "violation" and "leaks". A finding means that scry cannot rule out a dependence
+  on a secret. The JSON schema still accepts `kind` in older documents.
 
 ### Fixed
 
@@ -30,8 +111,56 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
 - **A malformed `component-provenance` section is always reported** (#216), not
   only when the caller asks for diagnostics.
 - **README, dossier and contract texts say what exists** (#214, #220): loom does
-  not read scry's invariants yet, sigil does not sign analysis runs, and
-  `closed-world` only means that no function is imported.
+  not read scry's invariants yet, and sigil does not sign analysis runs. The
+  README's examples used programs that never existed. The dossier no longer
+  claims TCL1, and no longer that the shipped Rust code is proven.
+- **Relations between floats.** scry reported `a - b <= 0` for a float and its
+  copy, which is false for NaN.
+- **An i64 value for an i32 result** after a `call_indirect` whose table entry
+  has another signature.
+- **The page showed an export named `f` as C++ `float`.**
+- **Every call with an incomplete list of targets now says why** when
+  diagnostics are on: scry follows only table 0, the table is imported or
+  exported, the module writes to it, or its entries are not all known or it may grow. Before,
+  a marked call in code that scry skips had no message. `sound` on a call is
+  about the WebAssembly module: a compiler that puts the tables into memory the
+  module can write breaks it.
+- **Gaps were counted once per pass over a loop.** One place is now one gap.
+- **i64 and float locals were shown as i32** after scry gave up on them, and
+  i64 parameters always, and results taken from them.
+- **`scry-mcp query` ignored a filter value it could not read** and returned
+  every match. It is now an error. An unknown filter name is still ignored.
+- **False `ProvenSafe` verdicts** (#284). scry could call a division safe that
+  traps, because it read a stale operand after a call to an import or after an
+  uninterpreted `if` or typed `block`, dropped branches out of such a region,
+  and ignored early returns when computing a function's result. v3.4.0 does
+  this on all 15 test modules. Program points, function results and call-site
+  arguments were affected the same way. Some facts are now weaker.
+- **False `ProvenSafe` verdicts on memory accesses and more divisions.** A
+  static offset above 2 GiB was read as negative, a negative address as below
+  zero, and an access to a second memory was checked against the first one's
+  size. Custom page sizes and table initialisers were ignored, and a verdict
+  from an early pass over a loop survived when a later pass gave up.
+- **Call graph.** Every call site now has exactly one edge, including calls in
+  skipped or dead code. A test checks this against calls counted from the text
+  of four real fused modules; v3.4.0 listed 506 of 1,360 in one of them. An
+  indirect call through a table whose contents are not fully known is tagged
+  `unsound-fallback` instead of `sound`.
+- **Program points at guarded branches** were published at the first operator
+  of the guard but already held the state after a branch not taken. They now
+  carry the `pc` of the `br_if`.
+- **`pentagon_facts`** gave an unsigned guard's constant with a sign, so
+  `x <u -1` read as `x < -1`. It is now the unsigned value, and the facts no
+  longer claim that both sides are non-negative.
+- **`reachable_from_exports`** left out imports that a reachable function calls.
+- **Taint findings** were missed when one arm of an `if` stored a secret and the
+  other arm overwrote it, and when a secret decided an early return.
+- **`param_ranges` no longer excludes real arguments** (#283, FEAT-036, since
+  v2.2.0). A direct call inside an `if` or a typed `block`, a tail call, or a
+  call in a loop that degrades on a later pass was not counted, so a function
+  called with 5 and 100 could be reported as `[5, 5]`. A parameter is now
+  narrowed only when every direct call in the bytecode was analysed and no
+  caller degraded. Some ranges that were right become unknown.
 - **The compliance-evidence bundle is back and can no longer go missing
   silently.** v3.4.0 shipped without `scry-<v>-compliance-evidence.tar.gz`
   (v3.3.0 had it): the release step ran rivet 0.22.0, which does not know the
@@ -44,6 +173,18 @@ Versioning: [SemVer 2.0](https://semver.org/spec/v2.0.0.html).
   `main -> ExitCode` lowers to `wasi:cli/exit.exit(result)`, so
   `ExitCode::from(2)` reached the host as 1 under wasmtime 50.0.2. Every exit
   path now goes through `std::process::exit`, natively too.
+
+### Known limits
+
+- **A small module can take minutes.** scry has no limit on its own run time. A
+  test function of 20 KB with 5000 locals and 2250 `if`s was not finished after
+  100 seconds; one of 8 KB with 2000 locals and 900 `if`s took 76 seconds and
+  513 MB. v3.4.0 did not finish the 8 KB one in 100 seconds. Run scry with a
+  time limit on modules you do not know (FEAT-107).
+- **A taint policy with a parameter or result number that no function has:** scry
+  ignores that number without a message. Check the numbers in the policy.
+- **scry does not validate the module.** It can accept one that a WebAssembly
+  engine rejects. Run `wasm-tools validate` first.
 
 ## [3.4.0] — 2026-11-27
 
